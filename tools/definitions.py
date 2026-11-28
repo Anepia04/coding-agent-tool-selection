@@ -178,6 +178,7 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
         function_name="read_file",
         search_hints=[
             "阅读", "查看", "浏览", "分析", "异常", "逻辑", "数据", "加载", "代码", "读取", "检查",
+            "文件",
             "read", "open", "view", "source",
         ],
     ),
@@ -195,7 +196,7 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
         },
         function_name="list_files",
         search_hints=[
-            "目录", "结构", "项目", "文件", "列表", "布局", "路径", "列出",
+            "目录", "结构", "项目", "文件", "列表", "布局", "路径", "列出", "遍历",
             "ls", "list", "tree", "dir", "glob",
         ],
     ),
@@ -298,6 +299,7 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
             "修改", "改动", "改成", "替换", "修复", "修正", "更新", "补全",
             "重构", "拆分", "提取", "消除", "统一", "处理", "新增", "实现", 
             "编写", "编辑", "添加", "补充", "清理", "删除",
+            "代码", "函数", "文本",
             "edit", "modify", "replace", "change", "fix", "update", "refactor",
         ],
     ),
@@ -317,7 +319,8 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
         function_name="write_file",
         search_hints=[
             "新增", "创建", "生成", "编写", "新建", "写入", "保存", "补充",
-            "修改", "文件",
+            "修改", 
+            "文件", "文本",
             "create", "write", "generate", "save", "new",
         ],
     ),
@@ -353,7 +356,7 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
         },
         function_name="move_path",
         search_hints=[
-            "移动", "命名", "改名", "迁移", "归档", "导入",
+            "移动", "命名", "改名", "迁移", "归档", "导入", "文件", "目录",
             "move", "rename", "relocate",
         ],
     ),
@@ -370,7 +373,7 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
         },
         function_name="delete_path",
         search_hints=[
-            "删除", "清理", "移除", "去掉", "孤立",
+            "删除", "清理", "移除", "去掉", "孤立", "文件", "目录",
             "delete", "remove", "clean", "drop",
         ],
     ),
@@ -423,7 +426,7 @@ EXAMPLE_TOOL_DEFINITIONS: List[ToolDefinition] = [
         parameters={"type": "object", "properties": {}, "required": []},
         function_name="git_status",
         search_hints=[
-            "状态", "变更", "提交", "工作", "清单",
+            "状态", "变更", "提交", "清单",
             "status", "staged", "working",
         ],
     ),

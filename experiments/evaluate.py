@@ -48,8 +48,10 @@ def evaluate_task_success(
        ``task_success`` 为假）直接判失败；
     2. 未提供 ``task`` 时无法核验代码状态，退化为流程级结论；
     3. 提供 ``task`` 时，在待评价工作区（``task["workspace_dir"]``，缺省回退到
-       ``project_path``）上核验：相对初始工作区确有改动，且全部测试通过
-       （``run_tests`` 的 ``ok`` 为真且确实发现了测试）。
+       ``project_path``）上核验工作区改动方向：
+       ``task["expects_workspace_change"]``（缺省 ``True``）为真时要求确有改动，
+       为假时（只读分析任务）反而要求**没有**改动；
+    4. 最后要求全部测试通过（``run_tests`` 的 ``ok`` 为真且确实发现了测试）。
 
     ``success_criteria`` 中超出测试覆盖范围的语义要求（如「函数复杂度下降」）
     无法自动判定，需人工复核；本函数只给出可自动核验的客观部分。
@@ -73,8 +75,22 @@ def evaluate_task_success(
 
     initial = task_source_dir(task)
     if initial.is_dir() and initial.resolve() != workspace.resolve():
-        if not workspace_changed(workspace, initial):
-            logger.info("任务 %s 的工作区未产生任何改动，判定为未完成", task.get("task_id"))
+        changed = workspace_changed(workspace, initial)
+        # expects_workspace_change 缺省为 True：绝大多数任务要求产出代码/文档改动。
+        # 只读分析类任务（如「审计工作区状态」「复核未提交差异」）把它置为 false，
+        # 此时判定反过来——不改动才算正确，动了文件说明越界了。
+        if bool(task.get("expects_workspace_change", True)):
+            if not changed:
+                logger.info(
+                    "任务 %s 要求改动工作区，但工作区未产生任何改动，判定为未完成",
+                    task.get("task_id"),
+                )
+                return False
+        elif changed:
+            logger.info(
+                "任务 %s 不要求改动工作区，但工作区被修改，判定为失败",
+                task.get("task_id"),
+            )
             return False
 
     try:

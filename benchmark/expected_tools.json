@@ -101,8 +101,8 @@
   },
   {
     "task_id": "task_021",
-    "required_tools": ["read_file", "write_file", "run_command", "edit_file", "run_tests"],
-    "optional_tools": ["check_syntax", "search_code"]
+    "required_tools": ["read_file", "run_command"],
+    "optional_tools": ["list_files", "edit_file", "write_file"]
   },
   {
     "task_id": "task_022",

@@ -489,6 +489,22 @@ class TestEvaluateTaskSuccess(TempDirTestCase):
         # 待评价目录就是初始目录时无法比对改动，只以测试结果为准
         self.assertTrue(evaluate.evaluate_task_success(self.run_result, task))
 
+    def test_change_expectation_defaults_to_true(self) -> None:
+        # 未声明 expects_workspace_change 时沿用旧行为：必须产生改动
+        self.assertNotIn("expects_workspace_change", self.task)
+        self.assertFalse(evaluate.evaluate_task_success(self.run_result, self.task))
+
+    def test_readonly_task_succeeds_without_change(self) -> None:
+        # 只读分析任务：不改动工作区、测试通过，即算完成
+        task = dict(self.task, expects_workspace_change=False)
+        self.assertTrue(evaluate.evaluate_task_success(self.run_result, task))
+
+    def test_readonly_task_fails_when_workspace_modified(self) -> None:
+        # 只读分析任务却改了文件，属于越界
+        task = dict(self.task, expects_workspace_change=False)
+        (self.copy / "calc.py").write_text(FIXED_CALC, encoding="utf-8")
+        self.assertFalse(evaluate.evaluate_task_success(self.run_result, task))
+
 
 # ---------------------------------------------------------------------------
 # 编排与落盘

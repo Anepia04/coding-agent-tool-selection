@@ -191,7 +191,7 @@ class Settings:
             agent=AgentConfig(
                 max_steps=_env_int("AGENT_MAX_STEPS", 8),
                 workspace_dir=workspace_dir,
-                allow_shell=_env_bool("AGENT_ALLOW_SHELL", False),
+                allow_shell=_env_bool("AGENT_ALLOW_SHELL", True),
             ),
             retrieval=RetrievalConfig(
                 top_k=_env_int("RETRIEVAL_TOP_K", 5),
