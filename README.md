@@ -78,7 +78,7 @@ coding-agent-tool-selection/
 │   ├── test_qwen_api.py       # 真实 API 连通性冒烟
 │   └── test_qwen_agent.py     # 真实三种模式 Function Calling 联调
 │
-├── tests/                     # 单元测试（168 项）
+├── tests/                     # 单元测试（178 项）
 ├── docs/architecture.md       # 架构与接口契约
 ├── workspace/                 # 工具文件操作 / 命令执行的活动目录
 ├── .experiment_workspaces/    # 实验工作副本（运行时生成，不进入版本库）
@@ -213,7 +213,7 @@ py scripts/probe_retrieval.py         # 检索排名 / 召回 / 噪声诊断
 python -m unittest discover -s tests -v
 ```
 
-当前 168 项测试全部通过（含 `tests/test_experiments.py` 的实验入口、指标、工作副本与编排落盘测试）。
+当前 178 项测试全部通过（含 `tests/test_experiments.py` 的实验入口、指标、工作副本与编排落盘测试）。
 
 ### 5.4 运行三组对照实验
 
@@ -279,10 +279,10 @@ python -m experiments.runner --top-k 5 --max-steps 8
 
 | 阶段 | 工作内容 | 负责成员 |
 |---|---|---|
-| 1 | 补齐 20 个 Benchmark 任务、对应工作区与 Expected Tools；完成 task_002 / task_003 工作区 | B |
+| 1 | ✅ 已完成：22 个 Benchmark 任务、对应工作区与 Expected Tools 全部就绪，`retrieval_query` 已预标注 | B |
 | 2 | ✅ 已完成：`run_baseline / run_fixed_topk / run_adaptive_topk` + 工作副本复制 / 重置（`experiments/workspace.py`） | C |
 | 3 | ✅ 已完成：`evaluate.py` 六项指标（成功率、Token、耗时、调用次数、Recall、Precision）+ `runner.py` 编排与 CSV 落盘 | C |
-| 4 | 运行正式三组对照实验，产出 `raw_results.csv` / `summary.csv`（入口已就绪：`python -m experiments.runner`；阻塞于阶段 1 的任务数据与 API Key） | C |
+| 4 | ✅ 首轮已运行：18 任务 × 3 模式 × 3 重复 = 162 次，产出 `raw_results.csv` / `summary.csv`。**待重跑**：`LLM_MAX_TOKENS=2048` 截断工具参数 JSON、`AGENT_MAX_STEPS=8` 偏紧（100/162 次撞上限），口径与偏差见 `docs/architecture.md` §10 | C |
 | 5 | 结果统计、图表、Demo 与汇报材料 | D |
 | 6 | 持续维护接口契约、检索效果调优（hints / 分词）、回归测试 | A |
 

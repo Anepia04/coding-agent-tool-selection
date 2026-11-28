@@ -453,6 +453,7 @@ run_experiment(config, agent, tasks, expected_tools)
   -> 逐「模式 × 重复序号」：
        prepare_workspace：复制 benchmark/workspaces/<task_id> 到
                           .experiment_workspaces/<task_id>/<mode>_r<n>（已存在先删除）
+                          并把副本内的 .gitdata 还原为 .git（初始目录保持原名）
        configure_workspace(副本)
          -> run_baseline / run_fixed_topk / run_adaptive_topk
        configure_workspace(None)
@@ -488,7 +489,8 @@ run_experiment(config, agent, tasks, expected_tools)
 2. **命令执行默认关闭**：`AGENT_ALLOW_SHELL=false` 时 `run_command` 抛 `PermissionError`；开启后仅允许白名单程序，且不经过 shell 解析；
 3. **输出截断**：工具输出限制在 `MAX_TOOL_OUTPUT_CHARS`，避免撑爆上下文；
 4. **敏感环境隔离**：子进程不继承名称含 `API_KEY / TOKEN / SECRET / PASSWORD` 等变量；
-5. **工作副本**：实验层（`experiments/workspace.py`）把 `benchmark/workspaces/<task_id>` 复制到 `.experiment_workspaces/<task_id>/<mode>_r<n>` 后运行，避免组间污染；该目录为运行时产物，不进入版本库。
+5. **工作副本**：实验层（`experiments/workspace.py`）把 `benchmark/workspaces/<task_id>` 复制到 `.experiment_workspaces/<task_id>/<mode>_r<n>` 后运行，避免组间污染；该目录为运行时产物，不进入版本库。Benchmark 为避免嵌套仓库把任务仓库存为 `.gitdata`（见 `benchmark/workspaces/README.md`），`prepare_workspace` 只在**副本内**还原为 `.git`，初始目录保持原名；
+6. **快照排除版本库元数据**：`snapshot_workspace` 跳过 `SNAPSHOT_IGNORED_DIR_NAMES`（含 `.git` 与 `.gitdata`）。否则 git 工具写入的元数据、以及「初始叫 `.gitdata` / 副本叫 `.git`」的命名差异，都会让 `workspace_changed` 恒为真，把「什么都没做」误判为成功。
 
 ---
 
@@ -516,12 +518,19 @@ run_experiment(config, agent, tasks, expected_tools)
 
 | 项目 | 状态 |
 |---|---|
-| 单元测试 | 168 项，`python -m unittest discover -s tests -v` 全部通过 |
+| 单元测试 | 178 项，`python -m unittest discover -s tests -v` 全部通过 |
 | 覆盖范围 | LLMClient（Mock）、TaskAnalyzer、TF-IDF、AdaptiveSelector、AgentController（单轮 / 多轮 / 异常）、Benchmark 结构、工具注册与 schema、实验入口 / 六项指标 / 工作副本 / 编排落盘（`tests/test_experiments.py`） |
 | 真实 Qwen4-Max | 已完成文本调用与三种模式 Function Calling 冒烟（`scripts/test_qwen_api.py`、`scripts/test_qwen_agent.py`） |
 | 检索诊断 | `scripts/probe_retrieval.py`：排名、交集词、recall@K、跨工具噪声词 |
 | 实验入口 | 已实现（成员 C）：`run_baseline / run_fixed_topk / run_adaptive_topk` |
 | 指标计算 | 已实现（成员 C）：六项指标 + 基于工作副本的成功判定 |
-| 正式对照实验 | 待运行：入口为 `python -m experiments.runner`，阻塞于 Benchmark 任务扩充（B）与 `LLM_API_KEY` |
+| 正式对照实验 | 已运行（成员 C）：`deepseek-flash`，18 任务 × 3 模式 × 3 重复 = 162 次，318 万 tokens / 37 分钟，结果见 `results/raw_results.csv`、`results/summary.csv` |
+
+首轮正式运行的口径与已知偏差（重跑前必须先看）：
+
+- **排除 4 个任务**：`task_017 / task_018 / task_022` 的成功判据要求「不改动任何文件」或只产出报告，与评价层「工作区必须确有改动」的规则冲突，正确完成会被判失败；`task_021` 需要 flake8，而 `flake8` 不在 `SHELL_COMMAND_WHITELIST` 内且 `AGENT_ALLOW_SHELL=false`。这四个任务需要 B 补充标注或调整工具白名单后再纳入。
+- **输出长度截断**：`LLM_MAX_TOKENS=2048` 会截断整文件 `write_file` / `edit_file` 的参数 JSON，`LLMClient` 解析失败后整个运行判 `error`（首轮 9 次）。这是装置约束而非能力差异，重跑应放宽到 8192。
+- **轮数上限偏紧**：100/162 次运行以 `max_steps` 终止（`AGENT_MAX_STEPS=8`），三组成功率被整体压低、组间差异被压平。
+- 剔除上述 9 次装置性错误后，成功率为 baseline 80.8% / fixed_topk 80.0% / adaptive_topk 88.2%，与含错误口径（77.8% / 74.1% / 83.3%）排序一致。
 
 真实 API 脚本手动执行、不进入 unittest；运行环境需可访问模型服务。

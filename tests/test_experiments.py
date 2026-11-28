@@ -384,6 +384,34 @@ class TestWorkspace(TempDirTestCase):
         (cache / "calc.pyc").write_bytes(b"cache")
         self.assertFalse(any("__pycache__" in key for key in snapshot_workspace(copy)))
 
+    def test_gitdata_is_restored_to_git_in_copy(self) -> None:
+        gitdata = self.initial / ".gitdata"
+        (gitdata / "objects").mkdir(parents=True)
+        (gitdata / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+        (gitdata / "objects" / "aa").write_bytes(b"object")
+
+        copy = prepare_workspace(self.task, self.work_root)
+        self.assertTrue((copy / ".git" / "HEAD").is_file())
+        self.assertTrue((copy / ".git" / "objects" / "aa").is_file())
+        self.assertFalse((copy / ".gitdata").exists())
+        # 初始工作区不能被改名，否则下一次复制就拿不到仓库了
+        self.assertTrue((self.initial / ".gitdata" / "HEAD").is_file())
+
+    def test_vcs_metadata_does_not_count_as_task_change(self) -> None:
+        gitdata = self.initial / ".gitdata"
+        gitdata.mkdir()
+        (gitdata / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+
+        copy = prepare_workspace(self.task, self.work_root)
+        # 副本里叫 .git、初始目录里叫 .gitdata，两边都必须排除，
+        # 否则「什么都没做」也会被判为产生了改动
+        self.assertFalse(workspace_changed(copy, self.initial))
+        self.assertFalse(any(".git" in key for key in snapshot_workspace(copy)))
+        self.assertFalse(any(".gitdata" in key for key in snapshot_workspace(self.initial)))
+
+        (copy / "calc.py").write_text(FIXED_CALC, encoding="utf-8")
+        self.assertTrue(workspace_changed(copy, self.initial))
+
     def test_run_workspace_tests_targets_given_copy(self) -> None:
         first = prepare_workspace(self.task, self.work_root, mode="baseline", repeat=1)
         second = prepare_workspace(self.task, self.work_root, mode="fixed_topk", repeat=1)

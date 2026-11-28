@@ -35,6 +35,14 @@ IGNORED_DIR_NAMES: frozenset = frozenset(
     }
 )
 
+#: 版本库元数据目录：benchmark 把 .git 存成 .gitdata 以避免嵌套仓库，
+#: 两者都不属于任务初始代码状态，快照必须一律排除（否则 git 工具的元数据写入
+#: 会被误判为「任务产生了改动」）。
+VCS_DIR_NAMES: frozenset = frozenset({".git", ".gitdata"})
+
+#: 快照跳过的目录 = 复制时跳过的目录 + 版本库元数据
+SNAPSHOT_IGNORED_DIR_NAMES: frozenset = IGNORED_DIR_NAMES | VCS_DIR_NAMES
+
 #: 占位文件名：只有这些文件的工作区视为「尚未就绪」
 PLACEHOLDER_FILES: frozenset = frozenset({".gitkeep"})
 
@@ -106,6 +114,12 @@ def prepare_workspace(
         destination,
         ignore=shutil.ignore_patterns(*IGNORED_DIR_NAMES, "*.pyc"),
     )
+    # benchmark 用 .gitdata 存放仓库以避免嵌套仓库（见 benchmark/workspaces/README.md），
+    # 副本必须改回 .git，git_status / git_diff 才能作用在任务自己的仓库上。
+    for gitdata in list(destination.rglob(".gitdata")):
+        target = gitdata.with_name(".git")
+        if gitdata.is_dir() and not target.exists():
+            gitdata.rename(target)
     logger.info("任务 %s 模式 %s 第 %d 次：工作副本 %s", task_id, mode, repeat, destination)
     return destination
 
@@ -117,7 +131,7 @@ def snapshot_workspace(directory: Path) -> Dict[str, str]:
         if not path.is_file():
             continue
         relative = path.relative_to(directory)
-        if any(part in IGNORED_DIR_NAMES for part in relative.parts):
+        if any(part in SNAPSHOT_IGNORED_DIR_NAMES for part in relative.parts):
             continue
         snapshot[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
     return snapshot
@@ -147,6 +161,8 @@ def run_workspace_tests(
 __all__ = [
     "DEFAULT_WORK_ROOT",
     "IGNORED_DIR_NAMES",
+    "VCS_DIR_NAMES",
+    "SNAPSHOT_IGNORED_DIR_NAMES",
     "PLACEHOLDER_FILES",
     "DEFAULT_TEST_TIMEOUT",
     "resolve_path",
