@@ -78,9 +78,13 @@ coding-agent-tool-selection/
 │   ├── recheck/               # 失败可复现性探针：3 个失败配置各追加 2 次
 │   └── figures/               # 统计图表
 │
+├── demo/                      # 单任务终端演示（成员 D）
+│   └── cli.py                 # 三种策略的归档展示与实跑轨迹回放
+│
 ├── scripts/                   # 联调与诊断脚本（手动执行）
 │   ├── probe_retrieval.py     # TF-IDF 检索诊断：排名、交集词、召回、噪声词
 │   ├── preanalyze_tasks.py    # 任务预标注：生成 retrieval_query / 约束
+│   ├── plot_results.py        # 从实验结果 CSV 生成图表
 │   ├── test_qwen_api.py       # 真实 API 连通性冒烟
 │   └── test_qwen_agent.py     # 真实三种模式 Function Calling 联调
 │
@@ -108,7 +112,7 @@ coding-agent-tool-selection/
 | 模型调用 | openai SDK | 对接 Qwen、DeepSeek 等 OpenAI 兼容接口 |
 | 配置 | python-dotenv | 自动加载项目根目录 `.env` |
 | 测试 | 标准库 unittest | 不引入额外测试框架 |
-| 可视化 | matplotlib（暂未启用） | 成员 D 后续启用 |
+| 可视化 | matplotlib（绘图时安装） | 实验结果图表 |
 
 项目不引入 LangChain、AutoGen 等 Agent 框架，执行循环由 `AgentController` 自行实现。
 
@@ -265,6 +269,25 @@ LLM_MAX_TOKENS=8192 AGENT_MAX_STEPS=16 AGENT_ALLOW_SHELL=true \
 - **消融二**用 `oracle_required`（只给必需工具）与 `oracle_expected`（必需 ∪ 可选）两个变体替代检索结果，测量「候选集一定给对」时省 Token / 提成功率的上限。`oracle − adaptive` 的差即检索缺陷造成的损失；在 oracle 下仍失败的任务与检索无关。输出 `results/ablation_oracle/`。
 - **已跑完 132 次（22 × 2 × 3）的两条结论**：① 成功率上限 **95.45%**，失败全部集中在 `task_020`（0/3），而 `task_012` 在 oracle 下 3/3 成功——即 adaptive 与上限之间的缺口**全部**来自检索漏选 `edit_file`；② **把候选集压到比 Top-5 更小并不继续省 Token**：`oracle_required` 平均只给 3.64 个工具，平均 tokens 反而略高于 adaptive（31700 vs 30144），说明省 Token 的收益在 16→5 这一段就已兑现，5 以下趋于平坦。详见 `docs/architecture.md` §10.6。
 - Oracle 实验的工作副本默认落在 `.ablation_workspaces/`，**与主实验隔离**——副本准备会先删除同名目录，共用根目录会破坏已保留的复核证据。
+
+### 5.6 生成实验图表
+
+```bash
+python -m pip install "matplotlib>=3.8.0"
+python scripts/plot_results.py
+```
+
+脚本离线读取已归档的 CSV，将第二轮主实验、两个消融和失败复核的 PNG 写入 `results/figures/`。图表使用总 Token，中文标签需要系统安装支持中文的字体（如微软雅黑或 Noto Sans CJK SC）。
+
+### 5.7 演示任务一
+
+```bash
+python -m demo.cli --task-id task_001
+```
+
+终端展示三种策略的候选工具、测试判定、调用次数、总 Token 和耗时。默认展示本地保存的实跑轨迹，首次使用时展示第二轮归档结果。两种展示方式均可离线使用。
+
+在本地配置好模型和 `LLM_API_KEY` 后，使用 `python -m demo.cli --task-id task_001 --live` 可以实际执行三种策略，并将逐步工具调用摘要保存到 `.devlogs/demo/task_001.json`。每种策略从独立任务副本开始，实跑结果与正式实验 CSV 分开保存。
 
 ---
 
