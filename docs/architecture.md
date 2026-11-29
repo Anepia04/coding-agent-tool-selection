@@ -234,17 +234,35 @@ avg_execution_time, avg_tool_call_count, avg_selected_tools,
 avg_tool_recall, avg_tool_precision
 ```
 
+`run_diagnostics.csv` 逐次记录判定证据与失败归因，列顺序见 `runner.DIAGNOSTICS_CSV_FIELDS`：
+
+```text
+task_id, experiment_mode, repeat, task_success, termination_reason, failure_cause,
+expects_workspace_change, workspace_changed, tests_ok,
+tests_passed, tests_failed, tests_total, no_tests_found, error_message
+```
+
+`failure_cause` 取值分两类：
+
+- **装置 / 环境限制**（`runner.LIMIT_CAUSES`）：`output_truncated`（工具参数 JSON 被 `LLM_MAX_TOKENS` 截断）、`step_limit`（撞上 `AGENT_MAX_STEPS`）、`workspace_error`（副本准备等文件系统 / 环境故障，`OSError`）；
+- **任务本身未完成**：`runtime_error`、`no_workspace`、`no_change`、`readonly_violation`、`tests_failed`、`no_tests_found`、`tests_unrunnable`。
+
+单次运行的装置故障不会中断整轮实验：`run_experiment` 捕获后为该次运行留下 `workspace_error` / `runtime_error` 记录，其余运行的结果照常落盘。
+
+短路之后未核验的三态字段（`workspace_changed / tests_ok / no_tests_found`）写空串，表示「没走到这一步」，不是「核验通过」。成功运行的 `failure_cause` 为空串。
+
 ### 4.7 跨模块契约
 
 ```text
 AgentRunResult（运行期轨迹）
   -> experiments.evaluate 抽取：task_success / tokens / 耗时 / 调用次数 / selected_tools
-  -> ExperimentResult（可落盘结果）+ RunRecord（Recall / Precision / 终止原因）
+  -> ExperimentResult（可落盘结果）+ RunRecord（Recall / Precision / 终止原因 / 判定证据）
   -> results/raw_results.csv（逐次运行）
   -> results/summary.csv（按模式聚合）
+  -> results/run_diagnostics.csv（逐次判定证据与失败归因）
 ```
 
-`AgentRunResult.task_success` 与最终任务成功是两个概念：前者只看 Agent 流程是否报错，后者由 `experiments/evaluate.py` 结合工作副本状态（改动 + 测试结果）判定。
+`AgentRunResult.task_success` 与最终任务成功是两个概念：前者只看 Agent 流程是否报错，后者由 `experiments/evaluate.py` 结合工作副本状态（改动方向 + 测试结果）判定。
 
 ---
 
@@ -358,6 +376,7 @@ run_adaptive_topk(agent, task) -> AgentRunResult
 
 ```python
 evaluate_task_success(result, task=None) -> bool
+collect_success_evidence(result, task=None) -> dict   # 逐项证据 + failure_cause
 calculate_token_usage(result) -> dict[str, int]   # input / output / total
 calculate_execution_time(result) -> float
 calculate_tool_call_count(result) -> int
@@ -365,12 +384,15 @@ calculate_tool_recall(selected_tools, expected_tools) -> float
 calculate_tool_precision(selected_tools, expected_tools) -> float
 ```
 
-`evaluate_task_success` 依次短路判定：
+`evaluate_task_success` 等价于 `collect_success_evidence(...)["success"]`，二者共用同一套短路顺序：
 
-1. 流程失败（`error_message` 非空 / `termination_reason == "error"` / `task_success` 为假）→ False；
+1. 流程失败（`error_message` 非空 / `termination_reason == "error"` / `task_success` 为假）→ False，归因 `output_truncated`（错误信息含「不是合法 JSON」）或 `runtime_error`；
 2. 未提供 `task` → 退化为流程级结论；
-3. 提供 `task` → 在待评价工作区（`task["workspace_dir"]`，缺省回退 `project_path`）上核验：
-   相对初始工作区**确有改动**，且**全部测试通过**（`run_tests` 的 `ok` 为真且 `no_tests_found` 为假）。
+3. 提供 `task` → 在待评价工作区（`task["workspace_dir"]`，缺省回退 `project_path`）上核验**改动方向**：
+   `task["expects_workspace_change"]`（缺省 True）为真时要求相对初始工作区确有改动，为假时（只读分析任务）反而要求没有改动，违反则归因 `no_change` / `readonly_violation`；
+4. 最后要求**全部测试通过**（`run_tests` 的 `ok` 为真且 `no_tests_found` 为假）。
+
+第 3、4 步失败时，若 `termination_reason == "max_steps"`，归因优先记为 `step_limit`（装置限制），原始证据仍保留在 evidence 中，便于复核「放宽上限是否也做不对」。
 
 `success_criteria` 中超出测试覆盖的语义要求（如「函数复杂度下降」）需人工复核。
 Expected Tools 只用于 Recall / Precision，**不参与成功判定**。
@@ -381,17 +403,20 @@ Expected Tools 只用于 Recall / Precision，**不参与成功判定**。
 
 ```python
 RunnerConfig(modes, top_k, max_steps, repeats, work_root, keep_workspaces,
-             tasks_file, expected_tools_file, raw_results_file, summary_file)
+             tasks_file, expected_tools_file, raw_results_file, summary_file,
+             diagnostics_file)
 run_experiment(config=None, agent=None, tasks=None, expected_tools=None) -> list[RunRecord]
 build_agent(settings=None, llm_client=None) -> AgentController
 load_tasks(path=None) -> list[dict]
 load_expected_tools(path=None) -> dict[str, dict]
 write_raw_results(records, path=None) -> Path
 write_summary(records, path=None) -> Path
+write_diagnostics(records, path=None) -> Path
+failure_cause_counts(records) -> dict[str, int]   # 只统计失败运行
 ```
 
-命令行：`python -m experiments.runner [--modes ...] [--task-id ...] [--top-k N] [--max-steps N] [--repeats N] [--keep-workspaces]`，
-退出码 0 成功 / 2 缺少 API Key / 3 无可运行任务。
+命令行：`python -m experiments.runner [--modes ...] [--task-id ...] [--top-k N] [--max-steps N] [--repeats N] [--keep-workspaces] [--diagnostics-out PATH]`，
+退出码 0 成功 / 2 缺少 API Key / 3 无可运行任务。运行结束打印按模式聚合的对照表与失败归因（装置限制 vs 任务未完成）。
 
 ### 5.8 工具实现
 
@@ -486,7 +511,7 @@ run_experiment(config, agent, tasks, expected_tools)
 由 `tools/implementations.py` 实现（成员 B）：
 
 1. **路径围栏**：所有路径必须是相对路径，解析后必须落在 `AGENT_WORKSPACE_DIR` 内；拒绝绝对路径、盘符、`..`、越界符号链接；
-2. **命令执行默认关闭**：`AGENT_ALLOW_SHELL=false` 时 `run_command` 抛 `PermissionError`；开启后仅允许白名单程序，且不经过 shell 解析；
+2. **命令执行受开关与白名单双重约束**：`AGENT_ALLOW_SHELL` 缺省为 `true`（`.env` 可覆盖）；置 `false` 时 `run_command` 抛 `PermissionError`，开启后也仅允许白名单程序，且不经过 shell 解析；
 3. **输出截断**：工具输出限制在 `MAX_TOOL_OUTPUT_CHARS`，避免撑爆上下文；
 4. **敏感环境隔离**：子进程不继承名称含 `API_KEY / TOKEN / SECRET / PASSWORD` 等变量；
 5. **工作副本**：实验层（`experiments/workspace.py`）把 `benchmark/workspaces/<task_id>` 复制到 `.experiment_workspaces/<task_id>/<mode>_r<n>` 后运行，避免组间污染；该目录为运行时产物，不进入版本库。Benchmark 为避免嵌套仓库把任务仓库存为 `.gitdata`（见 `benchmark/workspaces/README.md`），`prepare_workspace` 只在**副本内**还原为 `.git`，初始目录保持原名；
@@ -518,19 +543,61 @@ run_experiment(config, agent, tasks, expected_tools)
 
 | 项目 | 状态 |
 |---|---|
-| 单元测试 | 178 项，`python -m unittest discover -s tests -v` 全部通过 |
-| 覆盖范围 | LLMClient（Mock）、TaskAnalyzer、TF-IDF、AdaptiveSelector、AgentController（单轮 / 多轮 / 异常）、Benchmark 结构、工具注册与 schema、实验入口 / 六项指标 / 工作副本 / 编排落盘（`tests/test_experiments.py`） |
+| 单元测试 | 195 项，`python -m unittest discover -s tests -v` 全部通过 |
+| 覆盖范围 | LLMClient（Mock）、TaskAnalyzer、TF-IDF、AdaptiveSelector、AgentController（单轮 / 多轮 / 异常）、Benchmark 结构、工具注册与 schema、实验入口 / 六项指标 / 工作副本 / 编排落盘 / 失败归因（`tests/test_experiments.py`） |
 | 真实 Qwen4-Max | 已完成文本调用与三种模式 Function Calling 冒烟（`scripts/test_qwen_api.py`、`scripts/test_qwen_agent.py`） |
 | 检索诊断 | `scripts/probe_retrieval.py`：排名、交集词、recall@K、跨工具噪声词 |
 | 实验入口 | 已实现（成员 C）：`run_baseline / run_fixed_topk / run_adaptive_topk` |
 | 指标计算 | 已实现（成员 C）：六项指标 + 基于工作副本的成功判定 |
-| 正式对照实验 | 已运行（成员 C）：`deepseek-flash`，18 任务 × 3 模式 × 3 重复 = 162 次，318 万 tokens / 37 分钟，结果见 `results/raw_results.csv`、`results/summary.csv` |
+| 正式对照实验 | 已运行两轮（成员 C），模型 `deepseek-flash`。第二轮为当前口径：22 任务 × 3 模式 × 1 重复 = 66 次，291 万 tokens / 18.8 分钟，结果见 `results/raw_results.csv`、`results/summary.csv`、`results/run_diagnostics.csv`；首轮存档在 `results/round1/` |
 
-首轮正式运行的口径与已知偏差（重跑前必须先看）：
+### 10.1 第二轮（当前口径）
 
-- **排除 4 个任务**：`task_017 / task_018 / task_022` 的成功判据要求「不改动任何文件」或只产出报告，与评价层「工作区必须确有改动」的规则冲突，正确完成会被判失败；`task_021` 需要 flake8，而 `flake8` 不在 `SHELL_COMMAND_WHITELIST` 内且 `AGENT_ALLOW_SHELL=false`。这四个任务需要 B 补充标注或调整工具白名单后再纳入。
-- **输出长度截断**：`LLM_MAX_TOKENS=2048` 会截断整文件 `write_file` / `edit_file` 的参数 JSON，`LLMClient` 解析失败后整个运行判 `error`（首轮 9 次）。这是装置约束而非能力差异，重跑应放宽到 8192。
-- **轮数上限偏紧**：100/162 次运行以 `max_steps` 终止（`AGENT_MAX_STEPS=8`），三组成功率被整体压低、组间差异被压平。
-- 剔除上述 9 次装置性错误后，成功率为 baseline 80.8% / fixed_topk 80.0% / adaptive_topk 88.2%，与含错误口径（77.8% / 74.1% / 83.3%）排序一致。
+装置参数：`LLM_MAX_TOKENS=8192`、`AGENT_MAX_STEPS=16`、`AGENT_ALLOW_SHELL=true`。
+22 个任务全部纳入（`task_017 / 018 / 022` 由 `expects_workspace_change=false` 正确表达只读语义；`task_021` 改为 zipapp 交付，`python -m zipapp` 在白名单内）。
+
+| 模式 | 成功率 | 平均 Token | 平均耗时(s) | 平均调用次数 | 平均工具数 | Recall | Precision |
+|---|---|---|---|---|---|---|---|
+| baseline | 22/22 = 100% | 64475 | 20.89 | 21.41 | 16.0 | 1.000 | 0.398 |
+| fixed_topk | 21/22 = 95.45% | 37482 | 16.01 | 14.23 | 5.0 | 0.938 | 0.827 |
+| adaptive_topk | 20/22 = 90.91% | 30144 | 14.43 | 13.91 | 5.27 | 0.943 | 0.813 |
+
+**失败归因（`run_diagnostics.csv`）**：`output_truncated` 0 次、`step_limit` 0 次、`workspace_error` 0 次。
+4 次运行撞上 16 轮上限但**全部判定成功**，说明放宽后的上限已足够。3 次失败全部归因于任务本身：
+
+- `task_012`（fixed / adaptive）：`no_change`，检索出的 Top-5 缺 `edit_file`，模型无法改 README，自然结束但工作区无改动；
+- `task_020`（adaptive）：`no_tests_found`，同样缺 `edit_file`，移动测试文件后未能同步导入路径，`unittest discover` 找不到测试。
+
+即**装置限制已不再是失败来源**，剩余失败可追溯到检索质量（`edit_file` 的 `search_hints` / 分词），属成员 A 的调优范围。
+
+**与首轮相比结论反转**：首轮 adaptive_topk 成功率最高（83.3% vs baseline 77.8%），第二轮 baseline 最高（100% vs adaptive 90.9%）。
+首轮的「动态选择更成功」是装置偏差——`LLM_MAX_TOKENS=2048` 与 `AGENT_MAX_STEPS=8` 对工具更多的 baseline 惩罚更重。
+放宽后 baseline 的工具完备性（Recall 恒为 1.0）转化为成功率优势，动态选择的收益体现在**代价**而非成功率：
+adaptive_topk 省 53.2% Token、耗时少 31%、Precision 约 2 倍，代价是 9.1 个百分点的成功率。
+
+### 10.2 数据来源与口径限制（引用数字前必读）
+
+第二轮运行到 `task_022` 时，Windows 杀毒/索引服务短暂占用刚复制出的 `.gitdata`，改名抛 `PermissionError` 中断了整轮实验；
+当时落盘在循环之后，已完成的 63 次运行未写入 CSV。已修复：`_restore_git_dir` 退避重试、单次运行故障不再中断整轮实验。
+
+`results/raw_results.csv` 的 66 行由以下方式恢复，**六项指标与失败归因均为真实值**：
+
+1. 运行日志记录的真实 `task_success / total_tokens / execution_time / tool_call_count / termination_reason / failure_cause`；
+2. `selected_tools` 与 Recall / Precision 由 TF-IDF + Selector **离线确定性重算**（无 API 调用），逐条与日志比对，63 次 0 处不符；
+3. `workspace_changed / tests_*` 等逐项证据在**保留的工作副本**上重新执行 `collect_success_evidence` 取回，63 次与当时日志 0 处不符；
+4. `task_022` 三次为修复后真实补跑，数据完整。
+
+**唯一缺失**：63 次运行的 `input_tokens` / `output_tokens` 拆分当时未落盘，无法恢复，这两列写 `0`。
+因此 `summary.csv` 的 `avg_input_tokens` / `avg_output_tokens` **不可用于分析或绘图**（被 0 值稀释），
+`avg_total_tokens` 及其余各列不受影响。需要输入/输出拆分时应重跑一轮。
+
+### 10.3 首轮存档（`results/round1/`）
+
+18 任务 × 3 模式 × 3 重复 = 162 次，318 万 tokens / 37.2 分钟，装置参数 `LLM_MAX_TOKENS=2048`、`AGENT_MAX_STEPS=8`、`AGENT_ALLOW_SHELL=false`。已知偏差：
+
+- **排除 4 个任务**：`task_017 / 018 / 022` 的只读语义当时无法表达（现已由 `expects_workspace_change` 解决）；`task_021` 当时需要 flake8，不在白名单内（现已改为 zipapp）；
+- **输出截断**：9 次运行因参数 JSON 被截断判 `error`；
+- **轮数上限偏紧**：100/162 次以 `max_steps` 终止，三组成功率被整体压低、组间差异被压平；
+- 剔除 9 次装置性错误后为 baseline 80.8% / fixed 80.0% / adaptive 88.2%，排序与含错误口径一致，但**该排序在第二轮被推翻**，不应作为结论引用。
 
 真实 API 脚本手动执行、不进入 unittest；运行环境需可访问模型服务。

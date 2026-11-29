@@ -26,8 +26,8 @@ Coding Agent 通常把全部工具 schema 随每轮请求发送给模型。工�
 
 | 状态 | 内容 |
 |---|---|
-| 已完成 | Agent 框架（多轮 Function Calling）、LLMClient（OpenAI 兼容）、TaskAnalyzer（含结构化检索字段）、TF-IDF 检索、AdaptiveSelector、工具库与安全边界、任务预标注脚本、真实 Qwen 联调脚本、**三组实验入口 + 工作副本隔离 + 六项指标 + 结果落盘（成员 C）** |
-| 待完成 | Benchmark 任务扩充与预标注数据（成员 B，当前仅 task_001 工作区就绪）、正式对照实验运行（需 API Key 与 B 的数据）、结果统计与可视化（成员 D） |
+| 已完成 | Agent 框架（多轮 Function Calling）、LLMClient（OpenAI 兼容）、TaskAnalyzer（含结构化检索字段）、TF-IDF 检索、AdaptiveSelector、工具库与安全边界、22 个 Benchmark 任务与预标注、**三组实验入口 + 工作副本隔离 + 六项指标 + 失败归因 + 结果落盘（成员 C）** |
+| 待完成 | 结果统计与可视化、Demo 与汇报材料（成员 D）；检索效果持续调优（成员 A） |
 
 ---
 
@@ -51,25 +51,25 @@ coding-agent-tool-selection/
 │   └── registry.py            # ToolRegistry：注册、schema 生成、执行
 │
 ├── benchmark/                 # 实验任务与标注（成员 B）
-│   ├── tasks.json             # Benchmark 任务（当前 3 条，task_001 已有示例工作区）
+│   ├── tasks.json             # Benchmark 任务（22 条，含 retrieval_query 预标注）
 │   ├── expected_tools.json    # required / optional 工具标注
-│   └── workspaces/            # 每个任务独立的初始代码工作区
-│       ├── task_001/          # 已提供 calculator 示例项目与测试
-│       ├── task_002/          # 占位，待成员 B 填充
-│       └── task_003/          # 占位，待成员 B 填充
+│   └── workspaces/            # 每个任务独立的初始代码工作区（task_001 … task_022 全部就绪）
+│       └── task_0NN/          # 任务仓库以 .gitdata 存放，实验副本内还原为 .git
 │
 ├── experiments/               # 实验入口与评价（成员 C）
 │   ├── baseline.py            # run_baseline：提供全部工具
 │   ├── fixed_topk.py          # run_fixed_topk：检索后固定取 K 个
 │   ├── adaptive_topk.py       # run_adaptive_topk：按复杂度动态确定 K
-│   ├── evaluate.py            # 六项指标 + 任务成功判定
+│   ├── evaluate.py            # 六项指标 + 任务成功判定 + 失败归因证据
 │   ├── workspace.py           # 工作副本复制 / 重置 / 改动快照 / 副本内测试
 │   ├── runner.py              # 对照实验编排、CSV 落盘、CLI 入口
 │   └── schemas.py             # ExperimentConfig / ExperimentResult
 │
 ├── results/                   # 实验结果（成员 D）
-│   ├── raw_results.csv        # 每次实验原始记录（空文件占位）
-│   ├── summary.csv            # 实验汇总（空文件占位）
+│   ├── raw_results.csv        # 每次实验原始记录（列契约由成员 A 冻结）
+│   ├── summary.csv            # 按模式聚合的汇总
+│   ├── run_diagnostics.csv    # 逐次判定证据与失败归因（装置限制 vs 任务未完成）
+│   ├── round1/                # 首轮运行存档（LLM_MAX_TOKENS=2048 / AGENT_MAX_STEPS=8）
 │   └── figures/               # 统计图表
 │
 ├── scripts/                   # 联调与诊断脚本（手动执行）
@@ -78,7 +78,7 @@ coding-agent-tool-selection/
 │   ├── test_qwen_api.py       # 真实 API 连通性冒烟
 │   └── test_qwen_agent.py     # 真实三种模式 Function Calling 联调
 │
-├── tests/                     # 单元测试（178 项）
+├── tests/                     # 单元测试（195 项）
 ├── docs/architecture.md       # 架构与接口契约
 ├── workspace/                 # 工具文件操作 / 命令执行的活动目录
 ├── .experiment_workspaces/    # 实验工作副本（运行时生成，不进入版本库）
@@ -135,7 +135,7 @@ copy .env.example .env
 | `LLM_MAX_TOKENS` | `2048` | 单次回复上限 |
 | `AGENT_MAX_STEPS` | `8` | Agent 最大执行轮数 |
 | `AGENT_WORKSPACE_DIR` | `workspace` | 工具文件操作 / 命令执行的活动目录 |
-| `AGENT_ALLOW_SHELL` | `false` | 是否允许 `run_command`（默认关闭） |
+| `AGENT_ALLOW_SHELL` | `true` | 是否允许 `run_command`（关闭时该工具抛 `PermissionError`；开启也仅允许白名单程序） |
 | `RETRIEVAL_TOP_K` | `5` | Fixed Top-K 的 K |
 | `ADAPTIVE_MIN_K` / `ADAPTIVE_MAX_K` | `3` / `8` | Adaptive Top-K 的取值区间 |
 | `DEFAULT_EXPERIMENT_MODE` | `baseline` | 默认实验模式 |
@@ -213,7 +213,7 @@ py scripts/probe_retrieval.py         # 检索排名 / 召回 / 噪声诊断
 python -m unittest discover -s tests -v
 ```
 
-当前 178 项测试全部通过（含 `tests/test_experiments.py` 的实验入口、指标、工作副本与编排落盘测试）。
+当前 195 项测试全部通过（含 `tests/test_experiments.py` 的实验入口、指标、工作副本、编排落盘与失败归因测试）。
 
 ### 5.4 运行三组对照实验
 
@@ -226,15 +226,22 @@ python -m experiments.runner --task-id task_001 --repeats 3 --keep-workspaces
 
 # 自定义 K 与轮数上限
 python -m experiments.runner --top-k 5 --max-steps 8
+
+# 放宽装置限制跑全量（系统环境变量优先于 .env，无需改动密钥文件）
+LLM_MAX_TOKENS=8192 AGENT_MAX_STEPS=16 AGENT_ALLOW_SHELL=true \
+  python -m experiments.runner --repeats 1 --keep-workspaces
 ```
 
 实验流程：复制 `benchmark/workspaces/<task_id>` 到 `.experiment_workspaces/<task_id>/<mode>_r<n>`
-→ 在副本上运行 Agent → 以「工作区确有改动 + 全部测试通过」判定任务成功 → 写出
-`results/raw_results.csv`（逐次运行）与 `results/summary.csv`（按模式聚合）。
+→ 在副本上运行 Agent → 以「工作区改动方向符合 `expects_workspace_change` + 全部测试通过」判定任务成功 → 写出
+`results/raw_results.csv`（逐次运行）、`results/summary.csv`（按模式聚合）与
+`results/run_diagnostics.csv`（逐次判定证据与失败归因）。
 
 - 初始工作区尚未就绪的任务（只有 `.gitkeep` 占位）会被跳过并告警，不计入成功率；
 - 正式实验前先执行 `python scripts/preanalyze_tasks.py` 冻结 `retrieval_query`，保证三种模式共用同一份任务语义；
-- Expected Tools 只用于 Recall / Precision，不参与任务成功判定。
+- Expected Tools 只用于 Recall / Precision，不参与任务成功判定；
+- **失败归因**：`run_diagnostics.csv` 的 `failure_cause` 区分装置/环境限制（`output_truncated` = 输出被 `LLM_MAX_TOKENS` 截断、`step_limit` = 撞上 `AGENT_MAX_STEPS`、`workspace_error` = 副本准备等环境故障）与任务本身未完成（`no_change` / `readonly_violation` / `tests_failed` 等）。运行结束会在终端打印按模式的归因统计。
+- **当前数据的口径限制**：第二轮有 63 次运行因中断后从日志与保留副本精确重建，`input_tokens` / `output_tokens` 两列为 `0`（当时未落盘、无法恢复），故 `summary.csv` 的 `avg_input_tokens` / `avg_output_tokens` **不可用于分析或绘图**；`avg_total_tokens` 与其余各列均为真实值。详见 `docs/architecture.md` §10.2。
 
 ---
 
@@ -282,7 +289,7 @@ python -m experiments.runner --top-k 5 --max-steps 8
 | 1 | ✅ 已完成：22 个 Benchmark 任务、对应工作区与 Expected Tools 全部就绪，`retrieval_query` 已预标注 | B |
 | 2 | ✅ 已完成：`run_baseline / run_fixed_topk / run_adaptive_topk` + 工作副本复制 / 重置（`experiments/workspace.py`） | C |
 | 3 | ✅ 已完成：`evaluate.py` 六项指标（成功率、Token、耗时、调用次数、Recall、Precision）+ `runner.py` 编排与 CSV 落盘 | C |
-| 4 | ✅ 首轮已运行：18 任务 × 3 模式 × 3 重复 = 162 次，产出 `raw_results.csv` / `summary.csv`。**待重跑**：`LLM_MAX_TOKENS=2048` 截断工具参数 JSON、`AGENT_MAX_STEPS=8` 偏紧（100/162 次撞上限），口径与偏差见 `docs/architecture.md` §10 | C |
+| 4 | ✅ 已运行两轮：首轮 18 任务 × 3 模式 × 3 重复 = 162 次（存档 `results/round1/`）；**第二轮为当前口径**，22 任务 × 3 模式 × 1 重复 = 66 次，`LLM_MAX_TOKENS=8192` / `AGENT_MAX_STEPS=16` / `AGENT_ALLOW_SHELL=true`，装置性失败归零。成功率 baseline 100% / fixed 95.5% / adaptive 90.9%，adaptive 省 53.2% Token。**结论与首轮反转**，口径与数据来源限制见 `docs/architecture.md` §10 | C |
 | 5 | 结果统计、图表、Demo 与汇报材料 | D |
 | 6 | 持续维护接口契约、检索效果调优（hints / 分词）、回归测试 | A |
 

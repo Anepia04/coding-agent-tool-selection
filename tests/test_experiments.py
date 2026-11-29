@@ -13,16 +13,21 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from agent.controller import AgentController, AgentRunResult
 from agent.llm_client import LLMResponse, ToolCall
 from agent.task_analyzer import TaskInfo
 from experiments import adaptive_topk, baseline, evaluate, fixed_topk
 from experiments.runner import (
+    DIAGNOSTICS_CSV_FIELDS,
+    LIMIT_CAUSES,
     SUMMARY_CSV_FIELDS,
     RunnerConfig,
+    RunRecord,
+    failure_cause_counts,
     run_experiment,
+    write_diagnostics,
     write_raw_results,
     write_summary,
 )
@@ -412,6 +417,43 @@ class TestWorkspace(TempDirTestCase):
         (copy / "calc.py").write_text(FIXED_CALC, encoding="utf-8")
         self.assertTrue(workspace_changed(copy, self.initial))
 
+    def test_gitdata_rename_retries_transient_windows_lock(self) -> None:
+        # Windows 杀毒/索引服务会短暂占用刚复制出的目录，rename 抛 WinError 5
+        gitdata = self.initial / ".gitdata"
+        gitdata.mkdir()
+        (gitdata / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+        original = Path.rename
+        attempts = {"n": 0}
+
+        def flaky(path, target):
+            if path.name == ".gitdata":
+                attempts["n"] += 1
+                if attempts["n"] <= 2:
+                    raise PermissionError(5, "拒绝访问")
+            return original(path, target)
+
+        with patch.object(Path, "rename", flaky), patch("experiments.workspace.time.sleep"):
+            copy = prepare_workspace(self.task, self.work_root)
+
+        self.assertEqual(attempts["n"], 3)
+        self.assertTrue((copy / ".git" / "HEAD").is_file())
+        self.assertFalse((copy / ".gitdata").exists())
+
+    def test_gitdata_rename_raises_after_retries_exhausted(self) -> None:
+        gitdata = self.initial / ".gitdata"
+        gitdata.mkdir()
+        (gitdata / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+        original = Path.rename
+
+        def locked(path, target):
+            if path.name == ".gitdata":
+                raise PermissionError(5, "拒绝访问")
+            return original(path, target)
+
+        with patch.object(Path, "rename", locked), patch("experiments.workspace.time.sleep"):
+            with self.assertRaises(PermissionError):
+                prepare_workspace(self.task, self.work_root)
+
     def test_run_workspace_tests_targets_given_copy(self) -> None:
         first = prepare_workspace(self.task, self.work_root, mode="baseline", repeat=1)
         second = prepare_workspace(self.task, self.work_root, mode="fixed_topk", repeat=1)
@@ -504,6 +546,98 @@ class TestEvaluateTaskSuccess(TempDirTestCase):
         task = dict(self.task, expects_workspace_change=False)
         (self.copy / "calc.py").write_text(FIXED_CALC, encoding="utf-8")
         self.assertFalse(evaluate.evaluate_task_success(self.run_result, task))
+
+
+class TestSuccessEvidence(TempDirTestCase):
+    """失败归因：区分装置限制（截断 / 轮数上限）与任务本身未完成。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.initial = self.root / "initial"
+        write_project(self.initial)
+        self.copy = prepare_workspace(
+            task_dict(project_path=str(self.initial)), self.root / "copies"
+        )
+        self.task = task_dict(
+            project_path=str(self.initial), workspace_dir=str(self.copy)
+        )
+
+    def run_result(self, **overrides) -> AgentRunResult:
+        fields = dict(
+            task_id="task_001", mode="baseline", task_success=True,
+            termination_reason="completed",
+        )
+        fields.update(overrides)
+        return AgentRunResult(**fields)
+
+    def test_evidence_agrees_with_success_verdict(self) -> None:
+        (self.copy / "calc.py").write_text(FIXED_CALC, encoding="utf-8")
+        (self.copy / "tests" / "test_zero.py").write_text(ZERO_TEST, encoding="utf-8")
+        result = self.run_result()
+        evidence = evaluate.collect_success_evidence(result, self.task)
+        self.assertTrue(evidence["success"])
+        self.assertEqual(evidence["failure_cause"], "")
+        self.assertTrue(evidence["workspace_changed"])
+        self.assertTrue(evidence["tests_ok"])
+        self.assertEqual(
+            evidence["success"], evaluate.evaluate_task_success(result, self.task)
+        )
+
+    def test_truncated_output_is_attributed_to_token_limit(self) -> None:
+        result = self.run_result(
+            task_success=False, termination_reason="error",
+            error_message="LLMClientError: 工具调用参数不是合法 JSON",
+        )
+        evidence = evaluate.collect_success_evidence(result, self.task)
+        self.assertEqual(evidence["failure_cause"], "output_truncated")
+        self.assertFalse(evidence["flow_ok"])
+        # 流程失败即短路，工作区与测试都没核验
+        self.assertIsNone(evidence["workspace_changed"])
+        self.assertIsNone(evidence["tests_ok"])
+
+    def test_other_flow_error_is_runtime_error(self) -> None:
+        result = self.run_result(
+            task_success=False, termination_reason="error", error_message="api down"
+        )
+        self.assertEqual(
+            evaluate.collect_success_evidence(result, self.task)["failure_cause"],
+            "runtime_error",
+        )
+
+    def test_step_limit_takes_precedence_over_task_cause(self) -> None:
+        # 撞上轮数上限且没改动：先归因于上限，但原始证据仍保留
+        result = self.run_result(termination_reason="max_steps")
+        evidence = evaluate.collect_success_evidence(result, self.task)
+        self.assertEqual(evidence["failure_cause"], "step_limit")
+        self.assertFalse(evidence["workspace_changed"])
+        self.assertIn(evidence["failure_cause"], LIMIT_CAUSES)
+
+    def test_completed_run_failure_is_genuine(self) -> None:
+        (self.copy / "calc.py").write_text(
+            INITIAL_CALC.replace("return a / b", "return a - b"), encoding="utf-8"
+        )
+        evidence = evaluate.collect_success_evidence(self.run_result(), self.task)
+        self.assertEqual(evidence["failure_cause"], "tests_failed")
+        self.assertNotIn(evidence["failure_cause"], LIMIT_CAUSES)
+        self.assertTrue(evidence["workspace_changed"])
+        self.assertGreater(evidence["tests_failed"], 0)
+
+    def test_unchanged_workspace_is_no_change(self) -> None:
+        evidence = evaluate.collect_success_evidence(self.run_result(), self.task)
+        self.assertEqual(evidence["failure_cause"], "no_change")
+        self.assertFalse(evidence["workspace_changed"])
+
+    def test_readonly_violation_is_reported(self) -> None:
+        task = dict(self.task, expects_workspace_change=False)
+        (self.copy / "calc.py").write_text(FIXED_CALC, encoding="utf-8")
+        evidence = evaluate.collect_success_evidence(self.run_result(), task)
+        self.assertEqual(evidence["failure_cause"], "readonly_violation")
+        self.assertFalse(evidence["expects_workspace_change"])
+
+    def test_missing_workspace_is_reported(self) -> None:
+        task = dict(self.task, workspace_dir=str(self.root / "missing"))
+        evidence = evaluate.collect_success_evidence(self.run_result(), task)
+        self.assertEqual(evidence["failure_cause"], "no_workspace")
 
 
 # ---------------------------------------------------------------------------
@@ -715,6 +849,93 @@ class TestRunner(TempDirTestCase):
             self.assertEqual(handle.readline().strip(), ",".join(RESULT_CSV_FIELDS))
         with open(self.summary_path, encoding="utf-8", newline="") as handle:
             self.assertEqual(list(csv.DictReader(handle)), [])
+        diagnostics = write_diagnostics([], self.root / "run_diagnostics.csv")
+        with open(diagnostics, encoding="utf-8", newline="") as handle:
+            self.assertEqual(handle.readline().strip(), ",".join(DIAGNOSTICS_CSV_FIELDS))
+            self.assertEqual(list(csv.DictReader(handle)), [])
+
+    def test_diagnostics_records_repeat_and_failure_cause(self) -> None:
+        agent, _ = self.build_agent(llm=FixingLLM(fail=True))
+
+        records = run_experiment(
+            self.config(repeats=2), agent=agent, tasks=[self.task], expected_tools=self.expected
+        )
+        path = write_diagnostics(records, self.root / "run_diagnostics.csv")
+
+        with open(path, encoding="utf-8", newline="") as handle:
+            reader = csv.DictReader(handle)
+            self.assertEqual(tuple(reader.fieldnames), DIAGNOSTICS_CSV_FIELDS)
+            rows = list(reader)
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([row["repeat"] for row in rows], ["1", "2"] * 3)
+        for row in rows:
+            self.assertEqual(row["termination_reason"], "error")
+            self.assertEqual(row["failure_cause"], "runtime_error")
+            self.assertIn("api down", row["error_message"])
+            # 流程失败即短路：未核验的字段留空，不能写成 False
+            self.assertEqual(row["workspace_changed"], "")
+            self.assertEqual(row["tests_ok"], "")
+
+    def test_diagnostics_of_successful_run_has_no_cause(self) -> None:
+        agent, _ = self.build_agent()
+
+        records = run_experiment(
+            self.config(), agent=agent, tasks=[self.task], expected_tools=self.expected
+        )
+        path = write_diagnostics(records, self.root / "run_diagnostics.csv")
+
+        with open(path, encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 3)
+        for row in rows:
+            self.assertEqual(row["task_success"], "True")
+            self.assertEqual(row["failure_cause"], "")
+            self.assertEqual(row["termination_reason"], "completed")
+            self.assertEqual(row["workspace_changed"], "True")
+            self.assertEqual(row["tests_ok"], "True")
+            self.assertEqual(row["expects_workspace_change"], "True")
+
+    def test_single_run_failure_does_not_abort_experiment(self) -> None:
+        # 装置故障（如副本目录被占用）只影响该次运行，其余运行的结果必须保留
+        agent, _ = self.build_agent()
+        original = prepare_workspace
+        attempts = {"n": 0}
+
+        def flaky(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise PermissionError(5, "拒绝访问")
+            return original(*args, **kwargs)
+
+        with patch("experiments.runner.prepare_workspace", flaky):
+            records = run_experiment(
+                self.config(), agent=agent, tasks=[self.task], expected_tools=self.expected
+            )
+
+        self.assertEqual(len(records), 3)
+        self.assertFalse(records[0].result.task_success)
+        self.assertEqual(records[0].evidence["failure_cause"], "workspace_error")
+        self.assertIn("workspace_error", LIMIT_CAUSES)
+        self.assertTrue(records[1].result.task_success)
+        self.assertTrue(records[2].result.task_success)
+        self.assertEqual(failure_cause_counts(records), {"workspace_error": 1})
+
+    def test_failure_cause_counts_separate_limits_from_task(self) -> None:
+        def record(cause: str, success: bool = False) -> RunRecord:
+            return RunRecord(
+                result=ExperimentResult("task_001", "baseline", task_success=success),
+                evidence={"failure_cause": cause, "success": success},
+            )
+
+        counts = failure_cause_counts([
+            record("step_limit"), record("output_truncated"),
+            record("tests_failed"), record("", success=True),
+        ])
+
+        self.assertEqual(
+            counts, {"step_limit": 1, "output_truncated": 1, "tests_failed": 1}
+        )
+        self.assertEqual(sum(n for c, n in counts.items() if c in LIMIT_CAUSES), 2)
 
 
 if __name__ == "__main__":

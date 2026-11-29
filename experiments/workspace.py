@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Union
 
@@ -119,9 +120,30 @@ def prepare_workspace(
     for gitdata in list(destination.rglob(".gitdata")):
         target = gitdata.with_name(".git")
         if gitdata.is_dir() and not target.exists():
-            gitdata.rename(target)
+            _restore_git_dir(gitdata, target)
     logger.info("任务 %s 模式 %s 第 %d 次：工作副本 %s", task_id, mode, repeat, destination)
     return destination
+
+
+def _restore_git_dir(source: Path, target: Path, attempts: int = 5) -> None:
+    """把副本内的 .gitdata 改回 .git，遇到瞬时占用时重试。
+
+    Windows 上刚复制出的目录会被杀毒 / 搜索索引服务短暂打开，此时 rename 抛
+    PermissionError(WinError 5)。占用是瞬时的，退避重试即可；重试耗尽仍失败才抛出。
+    """
+    for attempt in range(attempts):
+        try:
+            source.rename(target)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            delay = 0.2 * (attempt + 1)
+            logger.warning(
+                "副本内 %s 改名被占用，%.1fs 后重试（%d/%d）",
+                source.name, delay, attempt + 1, attempts,
+            )
+            time.sleep(delay)
 
 
 def snapshot_workspace(directory: Path) -> Dict[str, str]:

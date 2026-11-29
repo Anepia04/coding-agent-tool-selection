@@ -7,7 +7,9 @@
 
 任务成功判定不使用 Expected Tools：Expected Tools 是「人类会怎么做」的标注，
 不是任务正确性的依据。``evaluate_task_success`` 以工作副本的客观状态为准：
-流程无错误 + 工作区确有改动 + 全部测试通过。
+流程无错误 + 工作区改动方向符合 ``expects_workspace_change`` + 全部测试通过。
+``collect_success_evidence`` 额外返回逐项证据与失败归因，用于区分装置限制
+（输出截断 / 轮数上限）与任务本身未完成。
 
 负责成员：成员 C（指标实现）、成员 D（汇总与可视化）
 """
@@ -40,7 +42,7 @@ def evaluate_task_success(
     result: Union["ExperimentResult", "AgentRunResult"],
     task: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """判断单个任务是否成功。
+    """判断单个任务是否成功（等价于 ``collect_success_evidence(...)["success"]``）。
 
     判定规则（依次短路）：
 
@@ -63,48 +65,117 @@ def evaluate_task_success(
     Returns:
         任务是否成功。
     """
-    if _flow_failed(result):
-        return False
+    return bool(collect_success_evidence(result, task)["success"])
+
+
+def collect_success_evidence(
+    result: Union["ExperimentResult", "AgentRunResult"],
+    task: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """采集成功判定的全部客观证据，并给出失败归因。
+
+    与 ``evaluate_task_success`` 共用同一套短路顺序，因此结论完全一致；区别是
+    本函数把中间证据（终止原因、工作区是否改动、测试逐项计数）一并返回，
+    用于区分「实验装置限制导致的失败」与「任务本身没完成」：
+
+    - ``output_truncated``：工具参数 JSON 被 ``LLM_MAX_TOKENS`` 截断；
+    - ``step_limit``：撞上 ``AGENT_MAX_STEPS`` 轮数上限，流程未自然结束；
+    - ``no_change`` / ``readonly_violation`` / ``tests_failed``：装置无关，
+      属于模型确实没做对。
+
+    短路之后未核验的字段保持 ``None``，表示「没走到这一步」，而不是「核验通过」。
+    """
+    evidence: Dict[str, Any] = {
+        "flow_ok": not _flow_failed(result),
+        "termination_reason": getattr(result, "termination_reason", None),
+        "error_message": getattr(result, "error_message", None),
+        "expects_workspace_change": bool(
+            (task or {}).get("expects_workspace_change", True)
+        ),
+        "workspace_changed": None,
+        "tests_ok": None,
+        "tests_passed": 0,
+        "tests_failed": 0,
+        "tests_total": 0,
+        "no_tests_found": None,
+        "success": False,
+        "failure_cause": "",
+    }
+
+    if not evidence["flow_ok"]:
+        evidence["failure_cause"] = (
+            "output_truncated"
+            if "不是合法 JSON" in str(evidence["error_message"] or "")
+            else "runtime_error"
+        )
+        return evidence
     if task is None:
-        return True
+        evidence["success"] = True
+        return evidence
 
     workspace = _evaluation_workspace(task)
     if workspace is None or not workspace.is_dir():
         logger.warning("任务 %s 缺少可评价的工作区，判定为失败", task.get("task_id"))
-        return False
+        evidence["failure_cause"] = "no_workspace"
+        return evidence
 
     initial = task_source_dir(task)
     if initial.is_dir() and initial.resolve() != workspace.resolve():
         changed = workspace_changed(workspace, initial)
+        evidence["workspace_changed"] = changed
         # expects_workspace_change 缺省为 True：绝大多数任务要求产出代码/文档改动。
         # 只读分析类任务（如「审计工作区状态」「复核未提交差异」）把它置为 false，
         # 此时判定反过来——不改动才算正确，动了文件说明越界了。
-        if bool(task.get("expects_workspace_change", True)):
+        if evidence["expects_workspace_change"]:
             if not changed:
                 logger.info(
                     "任务 %s 要求改动工作区，但工作区未产生任何改动，判定为未完成",
                     task.get("task_id"),
                 )
-                return False
+                evidence["failure_cause"] = _limit_or(evidence, "no_change")
+                return evidence
         elif changed:
             logger.info(
                 "任务 %s 不要求改动工作区，但工作区被修改，判定为失败",
                 task.get("task_id"),
             )
-            return False
+            evidence["failure_cause"] = _limit_or(evidence, "readonly_violation")
+            return evidence
 
     try:
         report = run_workspace_tests(workspace)
     except Exception as exc:  # 测试无法执行（路径 / 超时 / 环境异常）视为未通过
         logger.warning("任务 %s 的测试执行失败: %s", task.get("task_id"), exc)
-        return False
+        evidence["failure_cause"] = _limit_or(evidence, "tests_unrunnable")
+        return evidence
 
-    success = bool(report.get("ok")) and not report.get("no_tests_found")
+    evidence["tests_passed"] = int(report.get("passed") or 0)
+    evidence["tests_failed"] = int(report.get("failed") or 0) + int(report.get("errors") or 0)
+    evidence["tests_total"] = int(report.get("total") or 0)
+    evidence["no_tests_found"] = bool(report.get("no_tests_found"))
+    evidence["tests_ok"] = bool(report.get("ok"))
+
+    success = evidence["tests_ok"] and not evidence["no_tests_found"]
+    evidence["success"] = success
+    if not success:
+        evidence["failure_cause"] = _limit_or(
+            evidence, "no_tests_found" if evidence["no_tests_found"] else "tests_failed"
+        )
     logger.info(
         "任务 %s 测试判定: success=%s passed=%s failed=%s",
         task.get("task_id"), success, report.get("passed"), report.get("failed"),
     )
-    return success
+    return evidence
+
+
+def _limit_or(evidence: Mapping[str, Any], task_cause: str) -> str:
+    """装置性原因优先：撞上轮数上限时，失败先归因于上限而非任务本身。
+
+    原始证据仍保留在 evidence 中，便于复核「即使放宽上限是否也做不对」。
+    """
+    if evidence.get("termination_reason") == "max_steps":
+        return "step_limit"
+    return task_cause
 
 
 def calculate_token_usage(
@@ -197,6 +268,7 @@ def _evaluation_workspace(task: Mapping[str, Any]) -> Optional[Path]:
 
 __all__ = [
     "evaluate_task_success",
+    "collect_success_evidence",
     "calculate_token_usage",
     "calculate_execution_time",
     "calculate_tool_call_count",

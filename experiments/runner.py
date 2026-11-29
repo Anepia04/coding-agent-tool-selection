@@ -5,7 +5,9 @@
 2. 为「任务 × 模式 × 重复序号」复制独立工作副本，保证各组初始状态一致；
 3. 通过三个 ``run_*`` 入口驱动同一个 AgentController，唯一差异是工具提供策略；
 4. 用 ``evaluate.py`` 的六项指标评价每次运行，写出 ``results/raw_results.csv``
-   与 ``results/summary.csv``（供成员 D 统计与可视化）。
+   与 ``results/summary.csv``（供成员 D 统计与可视化）；
+5. 把每次运行的终止原因、判定证据与失败归因写入 ``results/run_diagnostics.csv``，
+   用于区分实验装置限制（输出截断 / 轮数上限）与任务本身未完成。
 
 本模块只消费 ``AgentRunResult``，不绕过 AgentController 直接调用工具。
 
@@ -26,7 +28,7 @@ import json
 import logging
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -47,7 +49,7 @@ from .evaluate import (
     calculate_tool_call_count,
     calculate_tool_precision,
     calculate_tool_recall,
-    evaluate_task_success,
+    collect_success_evidence,
 )
 from .fixed_topk import run_fixed_topk
 from .schemas import RESULT_CSV_FIELDS, ExperimentConfig, ExperimentResult
@@ -77,6 +79,30 @@ SUMMARY_CSV_FIELDS: Tuple[str, ...] = (
     "avg_tool_precision",
 )
 
+#: run_diagnostics.csv 的列顺序（逐次运行的判定证据与失败归因）。
+#: raw_results.csv 的列契约由成员 A 维护、不含 termination_reason，
+#: 因此「装置限制 vs 任务本身未完成」的区分单独落盘，不改动 raw 列。
+DIAGNOSTICS_CSV_FIELDS: Tuple[str, ...] = (
+    "task_id",
+    "experiment_mode",
+    "repeat",
+    "task_success",
+    "termination_reason",
+    "failure_cause",
+    "expects_workspace_change",
+    "workspace_changed",
+    "tests_ok",
+    "tests_passed",
+    "tests_failed",
+    "tests_total",
+    "no_tests_found",
+    "error_message",
+)
+
+#: 归因分类中属于「装置 / 环境」而非模型能力的部分：放宽 LLM_MAX_TOKENS /
+#: AGENT_MAX_STEPS 或修复运行环境即可消除，不代表任务本身完不成。
+LIMIT_CAUSES: frozenset = frozenset({"output_truncated", "step_limit", "workspace_error"})
+
 
 @dataclass(frozen=True)
 class RunnerConfig:
@@ -91,6 +117,8 @@ class RunnerConfig:
         keep_workspaces: 运行结束后是否保留副本（便于人工复核改动）。
         tasks_file / expected_tools_file: benchmark 数据文件路径。
         raw_results_file / summary_file: 结果输出路径。
+        diagnostics_file: 逐次判定证据的输出路径，为空时落在 raw 同目录的
+            ``run_diagnostics.csv``。
     """
 
     modes: Tuple[str, ...] = EXPERIMENT_MODES
@@ -103,6 +131,7 @@ class RunnerConfig:
     expected_tools_file: Optional[Path] = None
     raw_results_file: Optional[Path] = None
     summary_file: Optional[Path] = None
+    diagnostics_file: Optional[Path] = None
 
     def __post_init__(self) -> None:
         if not self.modes:
@@ -119,13 +148,17 @@ class RunRecord:
     """一次运行的完整评价记录。
 
     ``result`` 是落盘到 raw_results.csv 的部分（字段契约由成员 A 维护）；
-    Recall / Precision 与终止原因只进入 summary.csv 与日志，不改动 raw 列。
+    Recall / Precision 与终止原因只进入 summary.csv 与日志，不改动 raw 列；
+    ``evidence`` 是 ``collect_success_evidence`` 的逐项判定证据与失败归因，
+    只进入诊断 CSV，用于区分装置限制与任务本身未完成。
     """
 
     result: ExperimentResult
     tool_recall: float = 0.0
     tool_precision: float = 0.0
     termination_reason: Optional[str] = None
+    repeat: int = 1
+    evidence: Dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -251,13 +284,21 @@ def run_experiment(
 
         for mode in config.modes:
             for repeat in range(1, config.repeats + 1):
-                records.append(
-                    _run_once(
-                        controller, frozen, mode, repeat,
-                        top_k=top_k, max_steps=max_steps, config=config,
-                        required=required, acceptable=acceptable,
+                try:
+                    records.append(
+                        _run_once(
+                            controller, frozen, mode, repeat,
+                            top_k=top_k, max_steps=max_steps, config=config,
+                            required=required, acceptable=acceptable,
+                        )
                     )
-                )
+                except Exception as exc:
+                    # 单次运行的装置故障不能中断整轮实验：否则已完成运行的付费结果
+                    # 会随异常一起丢失（落盘在循环之后）。
+                    logger.error(
+                        "任务 %s 模式 %s 第 %d 次运行失败: %s", task_id, mode, repeat, exc
+                    )
+                    records.append(_error_record(task_id, mode, repeat, exc))
     return records
 
 
@@ -290,7 +331,8 @@ def _run_once(
     finally:
         configure_workspace(None)
 
-    success = evaluate_task_success(run_result, dict(task, workspace_dir=str(workspace)))
+    evidence = collect_success_evidence(run_result, dict(task, workspace_dir=str(workspace)))
+    success = bool(evidence["success"])
     usage = calculate_token_usage(run_result)
     result = ExperimentResult(
         task_id=task_id or run_result.task_id,
@@ -309,12 +351,14 @@ def _run_once(
         tool_recall=calculate_tool_recall(result.selected_tools, required),
         tool_precision=calculate_tool_precision(result.selected_tools, acceptable),
         termination_reason=run_result.termination_reason,
+        repeat=repeat,
+        evidence=evidence,
     )
     logger.info(
-        "%s/%s r%d: success=%s tools=%d calls=%d tokens=%d time=%.2fs recall=%.2f precision=%.2f (%s)",
+        "%s/%s r%d: success=%s tools=%d calls=%d tokens=%d time=%.2fs recall=%.2f precision=%.2f (%s/%s)",
         task_id, mode, repeat, success, len(result.selected_tools), result.tool_call_count,
         result.total_tokens, result.execution_time, record.tool_recall, record.tool_precision,
-        record.termination_reason,
+        record.termination_reason, evidence.get("failure_cause") or "-",
     )
 
     if not config.keep_workspaces:
@@ -369,22 +413,38 @@ def _error_records(
     exc: Exception,
 ) -> List[RunRecord]:
     """任务无法运行时，为每个「模式 × 重复」留下一条失败记录。"""
+    return [
+        _error_record(task_id, mode, repeat, exc)
+        for mode in config.modes
+        for repeat in range(1, config.repeats + 1)
+    ]
+
+
+def _error_record(task_id: str, mode: str, repeat: int, exc: Exception) -> RunRecord:
+    """单次运行未能进行时的失败记录。
+
+    文件系统 / 环境类异常（``OSError``）归因为 ``workspace_error``，与模型自身的
+    ``runtime_error`` 区分开——前者是装置故障，不代表任务完不成。
+    """
     message = f"{type(exc).__name__}: {exc}"
-    records: List[RunRecord] = []
-    for mode in config.modes:
-        for _ in range(config.repeats):
-            records.append(
-                RunRecord(
-                    result=ExperimentResult(
-                        task_id=task_id,
-                        experiment_mode=mode,
-                        task_success=False,
-                        error_message=message,
-                    ),
-                    termination_reason="error",
-                )
-            )
-    return records
+    cause = "workspace_error" if isinstance(exc, OSError) else "runtime_error"
+    return RunRecord(
+        result=ExperimentResult(
+            task_id=task_id,
+            experiment_mode=mode,
+            task_success=False,
+            error_message=message,
+        ),
+        termination_reason="error",
+        repeat=repeat,
+        evidence={
+            "flow_ok": False,
+            "termination_reason": "error",
+            "error_message": message,
+            "success": False,
+            "failure_cause": cause,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +494,62 @@ def write_summary(
             writer.writerow(_summary_row(mode, group))
     logger.info("已写出 %d 个模式的汇总结果: %s", len(groups), target)
     return target
+
+
+def write_diagnostics(
+    records: Sequence[RunRecord],
+    path: Optional[Path] = None,
+) -> Path:
+    """写出逐次运行的判定证据与失败归因（列顺序见 ``DIAGNOSTICS_CSV_FIELDS``）。
+
+    短路之后未核验的字段写空值，表示「没走到这一步」，而不是「核验通过」。
+    """
+    target = (
+        resolve_path(path) if path is not None
+        else get_settings().results.raw_results_file.parent / "run_diagnostics.csv"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(DIAGNOSTICS_CSV_FIELDS))
+        writer.writeheader()
+        for record in records:
+            evidence = record.evidence
+            writer.writerow({
+                "task_id": record.result.task_id,
+                "experiment_mode": record.result.experiment_mode,
+                "repeat": record.repeat,
+                "task_success": record.result.task_success,
+                "termination_reason": (
+                    record.termination_reason or evidence.get("termination_reason") or ""
+                ),
+                "failure_cause": evidence.get("failure_cause") or "",
+                "expects_workspace_change": _csv_flag(evidence.get("expects_workspace_change")),
+                "workspace_changed": _csv_flag(evidence.get("workspace_changed")),
+                "tests_ok": _csv_flag(evidence.get("tests_ok")),
+                "tests_passed": evidence.get("tests_passed", 0),
+                "tests_failed": evidence.get("tests_failed", 0),
+                "tests_total": evidence.get("tests_total", 0),
+                "no_tests_found": _csv_flag(evidence.get("no_tests_found")),
+                "error_message": record.result.error_message or "",
+            })
+    logger.info("已写出 %d 条判定证据: %s", len(records), target)
+    return target
+
+
+def _csv_flag(value: Any) -> str:
+    """三态证据落盘：None 表示未核验，写空串而不是 False。"""
+    return "" if value is None else str(bool(value))
+
+
+def failure_cause_counts(records: Sequence[RunRecord]) -> Dict[str, int]:
+    """按失败归因计数（成功的运行不计入）。"""
+    counts: Dict[str, int] = {}
+    for record in records:
+        if record.result.task_success:
+            continue
+        cause = str(record.evidence.get("failure_cause") or "unknown")
+        counts[cause] = counts.get(cause, 0) + 1
+    return counts
 
 
 def _summary_row(mode: str, group: Sequence[RunRecord]) -> Dict[str, Any]:
@@ -491,6 +607,28 @@ def _print_summary(records: Sequence[RunRecord]) -> None:
         )
 
 
+def _print_attribution(records: Sequence[RunRecord]) -> None:
+    """打印失败归因：区分实验装置限制与任务本身未完成。"""
+    groups: Dict[str, List[RunRecord]] = {}
+    for record in records:
+        groups.setdefault(record.result.experiment_mode, []).append(record)
+
+    print()
+    print("失败归因（装置/环境 = output_truncated / step_limit / workspace_error，其余为任务本身未完成）")
+    for mode in EXPERIMENT_MODES:
+        group = groups.get(mode)
+        if not group:
+            continue
+        counts = failure_cause_counts(group)
+        total = sum(counts.values())
+        limit = sum(n for cause, n in counts.items() if cause in LIMIT_CAUSES)
+        detail = ", ".join(
+            f"{cause}={n}" for cause, n in sorted(counts.items(), key=lambda item: -item[1])
+        )
+        print(f"  {mode:<15} 失败={total:<3} 装置环境={limit:<3} "
+              f"任务未完成={total - limit:<3} {detail or '-'}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """命令行入口：``python -m experiments.runner``。
 
@@ -509,6 +647,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--keep-workspaces", action="store_true", help="保留工作副本便于复核")
     parser.add_argument("--raw-out", type=Path, default=None, help="raw_results.csv 输出路径")
     parser.add_argument("--summary-out", type=Path, default=None, help="summary.csv 输出路径")
+    parser.add_argument("--diagnostics-out", type=Path, default=None,
+                        help="run_diagnostics.csv 输出路径（逐次判定证据与失败归因）")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -528,6 +668,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         expected_tools_file=args.expected_tools,
         raw_results_file=args.raw_out,
         summary_file=args.summary_out,
+        diagnostics_file=args.diagnostics_out,
     )
 
     tasks = load_tasks(config.tasks_file)
@@ -542,6 +683,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"模型: {settings.model.model}；模式: {', '.join(config.modes)}；"
           f"K={config.top_k or settings.retrieval.top_k}；"
           f"max_steps={config.max_steps or settings.agent.max_steps}；repeats={config.repeats}")
+    print(f"装置参数: LLM_MAX_TOKENS={settings.model.max_tokens}；"
+          f"AGENT_ALLOW_SHELL={settings.agent.allow_shell}")
     records = run_experiment(config, tasks=tasks)
     if not records:
         print("没有可运行的任务：初始工作区尚未就绪或任务被过滤。", file=sys.stderr)
@@ -549,10 +692,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     raw_path = write_raw_results(records, config.raw_results_file)
     summary_path = write_summary(records, config.summary_file)
+    diagnostics_path = write_diagnostics(records, config.diagnostics_file)
     _print_summary(records)
+    _print_attribution(records)
     print()
     print(f"原始结果: {raw_path}")
     print(f"汇总结果: {summary_path}")
+    print(f"判定证据: {diagnostics_path}")
     if config.keep_workspaces:
         print(f"工作副本保留在: {resolve_path(config.work_root) if config.work_root else DEFAULT_WORK_ROOT}")
     return 0
@@ -566,11 +712,15 @@ __all__ = [
     "RunnerConfig",
     "RunRecord",
     "SUMMARY_CSV_FIELDS",
+    "DIAGNOSTICS_CSV_FIELDS",
+    "LIMIT_CAUSES",
     "load_tasks",
     "load_expected_tools",
     "build_agent",
     "run_experiment",
     "write_raw_results",
     "write_summary",
+    "write_diagnostics",
+    "failure_cause_counts",
     "main",
 ]
