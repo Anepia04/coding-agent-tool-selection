@@ -477,7 +477,10 @@ def write_summary(
     records: Sequence[RunRecord],
     path: Optional[Path] = None,
 ) -> Path:
-    """按实验模式聚合，写出汇总结果（列顺序见 ``SUMMARY_CSV_FIELDS``）。"""
+    """按实验模式聚合，写出汇总结果（列顺序见 ``SUMMARY_CSV_FIELDS``）。
+
+    行的顺序为各模式在记录中首次出现的顺序，因此消融实验的自定义分组名也能落盘。
+    """
     groups: Dict[str, List[RunRecord]] = {}
     for record in records:
         groups.setdefault(record.result.experiment_mode, []).append(record)
@@ -487,10 +490,7 @@ def write_summary(
     with open(target, "w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(SUMMARY_CSV_FIELDS))
         writer.writeheader()
-        for mode in EXPERIMENT_MODES:
-            group = groups.get(mode)
-            if not group:
-                continue
+        for mode, group in groups.items():
             writer.writerow(_summary_row(mode, group))
     logger.info("已写出 %d 个模式的汇总结果: %s", len(groups), target)
     return target
@@ -591,16 +591,13 @@ def _print_summary(records: Sequence[RunRecord]) -> None:
 
     print()
     print(
-        f"{'mode':<15}{'runs':<6}{'success':<9}{'tokens':<10}"
+        f"{'mode':<17}{'runs':<6}{'success':<9}{'tokens':<10}"
         f"{'time(s)':<10}{'calls':<8}{'tools':<8}{'recall':<9}{'precision'}"
     )
-    for mode in EXPERIMENT_MODES:
-        group = groups.get(mode)
-        if not group:
-            continue
+    for mode, group in groups.items():
         row = _summary_row(mode, group)
         print(
-            f"{mode:<15}{row['task_count']:<6}{row['success_rate']:<9.2%}"
+            f"{mode:<17}{row['task_count']:<6}{row['success_rate']:<9.2%}"
             f"{row['avg_total_tokens']:<10.1f}{row['avg_execution_time']:<10.2f}"
             f"{row['avg_tool_call_count']:<8.2f}{row['avg_selected_tools']:<8.2f}"
             f"{row['avg_tool_recall']:<9.3f}{row['avg_tool_precision']:.3f}"
@@ -615,17 +612,14 @@ def _print_attribution(records: Sequence[RunRecord]) -> None:
 
     print()
     print("失败归因（装置/环境 = output_truncated / step_limit / workspace_error，其余为任务本身未完成）")
-    for mode in EXPERIMENT_MODES:
-        group = groups.get(mode)
-        if not group:
-            continue
+    for mode, group in groups.items():
         counts = failure_cause_counts(group)
         total = sum(counts.values())
         limit = sum(n for cause, n in counts.items() if cause in LIMIT_CAUSES)
         detail = ", ".join(
             f"{cause}={n}" for cause, n in sorted(counts.items(), key=lambda item: -item[1])
         )
-        print(f"  {mode:<15} 失败={total:<3} 装置环境={limit:<3} "
+        print(f"  {mode:<17} 失败={total:<3} 装置环境={limit:<3} "
               f"任务未完成={total - limit:<3} {detail or '-'}")
 
 

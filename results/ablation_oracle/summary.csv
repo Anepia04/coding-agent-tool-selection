@@ -1,0 +1,3 @@
+experiment_mode,task_count,success_count,success_rate,avg_input_tokens,avg_output_tokens,avg_total_tokens,avg_execution_time,avg_tool_call_count,avg_selected_tools,avg_tool_recall,avg_tool_precision
+oracle_required,66,63,0.9545,28710.9242,2989.1061,31700.0303,16.6991,14.5,3.6364,1.0,1.0
+oracle_expected,66,63,0.9545,29849.5455,2939.4242,32788.9697,16.4008,15.7879,6.3636,1.0,1.0

@@ -1,0 +1,5 @@
+task_id,experiment_mode,task_success,input_tokens,output_tokens,total_tokens,execution_time,tool_call_count,selected_tools,error_message
+task_012,oracle_required,True,8806,1725,10531,10.9356,8,"[""read_file"", ""list_files"", ""edit_file""]",
+task_012,oracle_expected,True,15351,1980,17331,11.9633,10,"[""read_file"", ""list_files"", ""edit_file"", ""search_code"", ""run_tests""]",
+task_020,oracle_required,False,24203,12512,36715,74.792,13,"[""list_files"", ""move_path"", ""edit_file"", ""run_tests""]",
+task_020,oracle_expected,False,32135,3163,35298,19.535,19,"[""list_files"", ""move_path"", ""edit_file"", ""run_tests"", ""search_code"", ""read_file""]",

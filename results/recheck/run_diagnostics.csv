@@ -1,0 +1,7 @@
+task_id,experiment_mode,repeat,task_success,termination_reason,failure_cause,expects_workspace_change,workspace_changed,tests_ok,tests_passed,tests_failed,tests_total,no_tests_found,error_message
+task_012,fixed_topk,1,False,completed,no_change,True,False,,0,0,0,,
+task_012,fixed_topk,2,False,completed,no_change,True,False,,0,0,0,,
+task_012,adaptive_topk,1,False,completed,no_change,True,False,,0,0,0,,
+task_012,adaptive_topk,2,False,completed,no_change,True,False,,0,0,0,,
+task_020,adaptive_topk,1,False,completed,no_tests_found,True,True,False,0,1,0,True,
+task_020,adaptive_topk,2,True,completed,,True,True,True,2,0,2,False,

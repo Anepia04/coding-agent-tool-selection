@@ -63,13 +63,19 @@ coding-agent-tool-selection/
 │   ├── evaluate.py            # 六项指标 + 任务成功判定 + 失败归因证据
 │   ├── workspace.py           # 工作副本复制 / 重置 / 改动快照 / 副本内测试
 │   ├── runner.py              # 对照实验编排、CSV 落盘、CLI 入口
+│   ├── retrieval_ablation.py  # 消融一：以标注为金标准评价检索/选择（离线零成本）
+│   ├── oracle.py              # run_oracle：直接提供指定工具集，绕过检索与选择
+│   ├── ablation.py            # 消融二：Oracle 上限实验编排与 CLI
 │   └── schemas.py             # ExperimentConfig / ExperimentResult
 │
 ├── results/                   # 实验结果（成员 D）
 │   ├── raw_results.csv        # 每次实验原始记录（列契约由成员 A 冻结）
 │   ├── summary.csv            # 按模式聚合的汇总
 │   ├── run_diagnostics.csv    # 逐次判定证据与失败归因（装置限制 vs 任务未完成）
+│   ├── ablation_retrieval.csv / _summary.csv   # 消融一：检索质量与 required 全覆盖率
+│   ├── ablation_oracle/       # 消融二：Oracle 工具提供的成功率 / Token 上限
 │   ├── round1/                # 首轮运行存档（LLM_MAX_TOKENS=2048 / AGENT_MAX_STEPS=8）
+│   ├── recheck/               # 失败可复现性探针：3 个失败配置各追加 2 次
 │   └── figures/               # 统计图表
 │
 ├── scripts/                   # 联调与诊断脚本（手动执行）
@@ -78,10 +84,11 @@ coding-agent-tool-selection/
 │   ├── test_qwen_api.py       # 真实 API 连通性冒烟
 │   └── test_qwen_agent.py     # 真实三种模式 Function Calling 联调
 │
-├── tests/                     # 单元测试（195 项）
+├── tests/                     # 单元测试（217 项）
 ├── docs/architecture.md       # 架构与接口契约
 ├── workspace/                 # 工具文件操作 / 命令执行的活动目录
-├── .experiment_workspaces/    # 实验工作副本（运行时生成，不进入版本库）
+├── .experiment_workspaces/    # 主实验工作副本（运行时生成，不进入版本库）
+├── .ablation_workspaces/      # 消融实验工作副本（与主实验隔离）
 │
 ├── config.py                  # 统一配置与 .env 加载
 ├── requirements.txt
@@ -213,7 +220,7 @@ py scripts/probe_retrieval.py         # 检索排名 / 召回 / 噪声诊断
 python -m unittest discover -s tests -v
 ```
 
-当前 195 项测试全部通过（含 `tests/test_experiments.py` 的实验入口、指标、工作副本、编排落盘与失败归因测试）。
+当前 217 项测试全部通过（含 `tests/test_experiments.py` 的实验入口、指标、工作副本、编排落盘与失败归因测试）。
 
 ### 5.4 运行三组对照实验
 
@@ -242,6 +249,22 @@ LLM_MAX_TOKENS=8192 AGENT_MAX_STEPS=16 AGENT_ALLOW_SHELL=true \
 - Expected Tools 只用于 Recall / Precision，不参与任务成功判定；
 - **失败归因**：`run_diagnostics.csv` 的 `failure_cause` 区分装置/环境限制（`output_truncated` = 输出被 `LLM_MAX_TOKENS` 截断、`step_limit` = 撞上 `AGENT_MAX_STEPS`、`workspace_error` = 副本准备等环境故障）与任务本身未完成（`no_change` / `readonly_violation` / `tests_failed` 等）。运行结束会在终端打印按模式的归因统计。
 - **当前数据的口径限制**：第二轮有 63 次运行因中断后从日志与保留副本精确重建，`input_tokens` / `output_tokens` 两列为 `0`（当时未落盘、无法恢复），故 `summary.csv` 的 `avg_input_tokens` / `avg_output_tokens` **不可用于分析或绘图**；`avg_total_tokens` 与其余各列均为真实值。详见 `docs/architecture.md` §10.2。
+
+### 5.5 两个消融实验
+
+```bash
+# 消融一：检索/选择策略的有效性（离线确定性计算，不需要 API Key、零成本）
+python -m experiments.retrieval_ablation --max-k 8
+
+# 消融二：Oracle 上限——直接把预标注工具集交给模型（需要 API Key）
+LLM_MAX_TOKENS=8192 AGENT_MAX_STEPS=16 AGENT_ALLOW_SHELL=true \
+  python -m experiments.ablation --repeats 3
+```
+
+- **消融一**以 `expected_tools.json` 为金标准，评价 `baseline` / `fixed@1..8` / `adaptive` 共 10 个策略的工具集质量。关键指标是 **required 全覆盖率**（必需工具是否全被选中）而非平均 Recall：Recall 0.938 的 fixed@5 只有 77.3% 的任务拿全了必需工具，而漏一个可写文件的工具就直接等于任务失败。输出 `results/ablation_retrieval.csv` 与 `results/ablation_retrieval_summary.csv`。
+- **消融二**用 `oracle_required`（只给必需工具）与 `oracle_expected`（必需 ∪ 可选）两个变体替代检索结果，测量「候选集一定给对」时省 Token / 提成功率的上限。`oracle − adaptive` 的差即检索缺陷造成的损失；在 oracle 下仍失败的任务与检索无关。输出 `results/ablation_oracle/`。
+- **已跑完 132 次（22 × 2 × 3）的两条结论**：① 成功率上限 **95.45%**，失败全部集中在 `task_020`（0/3），而 `task_012` 在 oracle 下 3/3 成功——即 adaptive 与上限之间的缺口**全部**来自检索漏选 `edit_file`；② **把候选集压到比 Top-5 更小并不继续省 Token**：`oracle_required` 平均只给 3.64 个工具，平均 tokens 反而略高于 adaptive（31700 vs 30144），说明省 Token 的收益在 16→5 这一段就已兑现，5 以下趋于平坦。详见 `docs/architecture.md` §10.6。
+- Oracle 实验的工作副本默认落在 `.ablation_workspaces/`，**与主实验隔离**——副本准备会先删除同名目录，共用根目录会破坏已保留的复核证据。
 
 ---
 
@@ -292,6 +315,7 @@ LLM_MAX_TOKENS=8192 AGENT_MAX_STEPS=16 AGENT_ALLOW_SHELL=true \
 | 4 | ✅ 已运行两轮：首轮 18 任务 × 3 模式 × 3 重复 = 162 次（存档 `results/round1/`）；**第二轮为当前口径**，22 任务 × 3 模式 × 1 重复 = 66 次，`LLM_MAX_TOKENS=8192` / `AGENT_MAX_STEPS=16` / `AGENT_ALLOW_SHELL=true`，装置性失败归零。成功率 baseline 100% / fixed 95.5% / adaptive 90.9%，adaptive 省 53.2% Token。**结论与首轮反转**，口径与数据来源限制见 `docs/architecture.md` §10 | C |
 | 5 | 结果统计、图表、Demo 与汇报材料 | D |
 | 6 | 持续维护接口契约、检索效果调优（hints / 分词）、回归测试 | A |
+| 4b | ✅ 已完成两个消融：消融一（离线零成本）`fixed@5` 的 required 全覆盖率仅 77.3%、`adaptive` 81.8%、`fixed@8` 100%，漏选集中在 `edit_file`；消融二 Oracle 132 次（22 × 2 × 3）成功率上限 95.45%，`task_012` 可救 / `task_020` 不可救，且候选集压到 5 以下不再省 Token。见 `docs/architecture.md` §10.5–10.6 | C |
 
 ---
 

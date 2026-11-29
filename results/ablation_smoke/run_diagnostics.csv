@@ -1,0 +1,5 @@
+task_id,experiment_mode,repeat,task_success,termination_reason,failure_cause,expects_workspace_change,workspace_changed,tests_ok,tests_passed,tests_failed,tests_total,no_tests_found,error_message
+task_012,oracle_required,1,True,completed,,True,True,True,1,0,1,False,
+task_012,oracle_expected,1,True,completed,,True,True,True,1,0,1,False,
+task_020,oracle_required,1,False,completed,no_tests_found,True,True,False,0,1,0,True,
+task_020,oracle_expected,1,False,completed,no_tests_found,True,True,False,0,1,0,True,

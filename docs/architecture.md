@@ -418,6 +418,61 @@ failure_cause_counts(records) -> dict[str, int]   # 只统计失败运行
 命令行：`python -m experiments.runner [--modes ...] [--task-id ...] [--top-k N] [--max-steps N] [--repeats N] [--keep-workspaces] [--diagnostics-out PATH]`，
 退出码 0 成功 / 2 缺少 API Key / 3 无可运行任务。运行结束打印按模式聚合的对照表与失败归因（装置限制 vs 任务未完成）。
 
+`write_summary` 的行顺序是各分组在记录中**首次出现的顺序**（不是 `EXPERIMENT_MODES` 的固定顺序），因此消融实验的自定义分组名也能落盘；标准三组的顺序不变。
+
+### 5.7.1 消融实验（成员 C）
+
+两个消融回答两个不同的问题，共用主实验的判定口径与工作区隔离，因此结果可与 §10.1 直接并列。
+
+**消融一：检索 / 选择策略的有效性（`experiments/retrieval_ablation.py`，离线、零 API 成本）**
+
+以 `expected_tools.json` 为金标准，只评价「提供给模型的工具集」本身，不涉及模型执行：
+
+```python
+evaluate_selection(selected, required, optional, ranked_tools) -> dict
+build_rows(tasks, expected, *, max_k=8, selector_config=None) -> list[dict]
+summarize(rows) -> list[dict]
+missing_tool_counts(rows) -> dict[str, dict[str, int]]
+```
+
+每个任务算一次完整排名，再评价 `baseline`（全部工具）、`fixed@1..max_k`、`adaptive` 共 10 个策略。
+除 Recall / Precision 外给出三项诊断指标：
+
+- `full_coverage`：`required_tools ⊆ selected`。**比平均 Recall 更能预测成功率**——task_012 已证明漏选一个必需工具（手上没有任何可写文件的工具）直接等于任务失败；
+- `missing_required` / `noise_tools`：漏选的必需工具 / 既非必需也非可选的噪声工具；
+- `required_mean_rank`：必需工具在完整排名中的平均位次，衡量排序质量，与 K 无关。
+
+落盘 `results/ablation_retrieval.csv`（列见 `RETRIEVAL_CSV_FIELDS`）与 `results/ablation_retrieval_summary.csv`（`RETRIEVAL_SUMMARY_FIELDS`）。
+命令行 `python -m experiments.retrieval_ablation [--max-k N] [--out PATH] [--summary-out PATH]`，**不需要 API Key**。
+
+**消融二：Oracle 工具提供（`experiments/oracle.py` + `experiments/ablation.py`，需 API）**
+
+用标注工具集替代检索 + 选择的结果，测量「候选集一定给对」时的上限：
+
+```python
+run_oracle(agent, task, tools) -> AgentRunResult
+oracle_tools(variant, annotation) -> list[str]
+AblationConfig(variants, repeats, max_steps, work_root, keep_workspaces, ...)
+run_ablation(config=None, agent=None, tasks=None, expected_tools=None) -> list[RunRecord]
+```
+
+- `oracle_required`：只给 `required_tools`（最紧的正确集合，Token 下界）；
+- `oracle_expected`：给 `required_tools ∪ optional_tools`（宽松的正确集合）。
+
+注入方式与 `run_fixed_topk` 同构：`run_oracle` 临时把 `agent.retriever` / `agent.selector` 换成钉死工具集的实现，
+运行结束（含异常）后恢复。`AgentController` 只通过这两个对象决定工具集，**因此不需要改动 `config.EXPERIMENT_MODES` 或 controller**。
+空工具集或含未注册工具名抛 `ValueError`。
+
+与主实验的差异只有两处，其余全部复用 runner：分组名用变体名写入 `experiment_mode`；
+默认工作副本根目录是 `.ablation_workspaces`（`DEFAULT_ABLATION_WORK_ROOT`），**与主实验的 `.experiment_workspaces` 分开**——
+`prepare_workspace` 会先删除同名目标目录，共用根目录会破坏已保留的复核证据。
+默认输出 `results/ablation_oracle/{raw_results,summary,run_diagnostics}.csv`。
+
+命令行 `python -m experiments.ablation [--variants ...] [--task-id ...] [--repeats N] [--max-steps N] [--work-root PATH] [--drop-workspaces]`。
+
+归因读法：`oracle − adaptive` 的差 = 检索缺陷造成的损失；`adaptive − oracle` 的成本差 = 候选集大小带来的开销。
+若某任务在 oracle 下仍失败，则该失败与检索无关，属于模型执行能力或任务判定口径问题。
+
 ### 5.8 工具实现
 
 `tools/implementations.py` 提供 16 个函数：`read_file / write_file / list_files / file_info / edit_file / apply_patch / delete_path / move_path / search_code / find_symbol / list_todos / run_tests / check_syntax / git_status / git_diff / run_command`。
@@ -599,5 +654,78 @@ adaptive_topk 省 53.2% Token、耗时少 31%、Precision 约 2 倍，代价是 
 - **输出截断**：9 次运行因参数 JSON 被截断判 `error`；
 - **轮数上限偏紧**：100/162 次以 `max_steps` 终止，三组成功率被整体压低、组间差异被压平；
 - 剔除 9 次装置性错误后为 baseline 80.8% / fixed 80.0% / adaptive 88.2%，排序与含错误口径一致，但**该排序在第二轮被推翻**，不应作为结论引用。
+
+### 10.4 失败可复现性探针（`results/recheck/`）
+
+第二轮每格只跑 1 次。为区分系统性失败与偶然失败，对 3 个失败配置各追加 2 次独立运行（装置参数相同，工作副本与输出独立，不影响正式数据集），共 6 次、13.9 万 tokens。
+
+| 配置 | 正式轮 | 追加两次 | 合计成功 | 性质 |
+|---|---|---|---|---|
+| task_012 / fixed_topk | 失败 `no_change` | 失败 / 失败 | 0/3 | 系统性 |
+| task_012 / adaptive_topk | 失败 `no_change` | 失败 / 失败 | 0/3 | 系统性 |
+| task_020 / adaptive_topk | 失败 `no_tests_found` | 失败 / 成功 | 1/3 | 含偶然成分 |
+
+- **task_012 是确定性失败**：Top-5 为 `list_files / delete_path / move_path / read_file / run_tests`，`write_file / edit_file / apply_patch` 全部落选，**没有任何可写文件的工具**，而任务要求修改 README。`temperature=0` 且检索与选择均为确定性，故该失败 100% 可复现，属检索缺陷而非运气。
+- **task_020 含偶然成分**：Top-5 含 `write_file`，具备完成条件，3 次中 1 次成功；同任务 fixed_topk 同样缺 `edit_file` 却成功，佐证缺失工具可被绕过。
+
+**对结论的影响**：adaptive_topk 的 90.9% 含噪声——若 task_020 抽到成功样本则为 95.5%（与 fixed_topk 持平），baseline 与 adaptive 的差距由 9.1pp 缩至 4.5pp。task_012 的两次失败是系统性的，构成 Top-K 选择的真实代价。**每格 1 次的成功率排序偏脆弱，正式结论应基于多次重复。**
+
+### 10.5 消融一：检索质量（`results/ablation_retrieval*.csv`，离线零成本）
+
+22 任务 × 10 策略 = 220 行。金标准为 `expected_tools.json`，全部为确定性计算。
+
+| 策略 | 平均工具数 | Recall | Precision | **required 全覆盖率** |
+|---|---|---|---|---|
+| baseline | 16.00 | 1.000 | 0.398 | **100.00%** |
+| fixed@3 | 3.00 | 0.690 | 0.909 | 13.64% |
+| fixed@4 | 4.00 | 0.850 | 0.875 | 50.00% |
+| fixed@5 | 5.00 | 0.938 | 0.827 | **77.27%** |
+| fixed@6 | 6.00 | 0.974 | 0.765 | 90.91% |
+| fixed@7 | 7.00 | 0.989 | 0.708 | 95.45% |
+| fixed@8 | 8.00 | 1.000 | 0.653 | **100.00%** |
+| adaptive | 5.27 | 0.943 | 0.813 | **81.82%** |
+
+- **Recall 高不等于够用**：fixed@5 的 Recall 已达 0.938，但只有 77.3% 的任务拿到了全部必需工具；adaptive 略好（81.8%）。这与 §10.1 的失败分布一致——3 次失败全部落在全覆盖率缺口里。
+- **全覆盖率是成功率的先行指标**：baseline 100% 全覆盖 ↔ 100% 成功；adaptive 81.8% 全覆盖 ↔ 90.9% 成功（缺失的必需工具有时可被其他工具绕过）。
+- **K 的权衡曲线**：K=5→8 使全覆盖率从 77.3% 升到 100%，代价是 Precision 从 0.827 降到 0.653。**K=8 是「零漏选」的最小 K**，可作为提高成功率同时仍省 Token 的候选配置（16→8 仍砍掉一半候选集）。
+- **系统性漏选集中在 `edit_file`**：adaptive 漏选 `edit_file` 2 次、`list_files` 1 次、`read_file` 1 次；fixed@5 漏选 `read_file` 2 次、`edit_file` 2 次、`run_tests` 1 次。`edit_file` 在 K=7 时仍被漏选 1 次，说明这是排序问题而非 K 太小——指向成员 A 的 `search_hints` / 分词调优。
+- **交叉校验**：本表 fixed@5 与 adaptive 的 Recall / Precision（0.938/0.827、0.943/0.813）与 §10.1 第二轮实测完全一致，独立佐证了 §10.2 重建数据集的正确性。
+
+### 10.6 消融二：Oracle 上限（`results/ablation_oracle/`）
+
+22 任务 × 2 变体 × 3 重复 = 132 次，426 万 tokens / 36.4 分钟 agent 时间。装置参数与 §10.1 完全相同
+（`LLM_MAX_TOKENS=8192` / `AGENT_MAX_STEPS=16` / `AGENT_ALLOW_SHELL=true`），工作副本独立于主实验。
+本轮 `input_tokens` / `output_tokens` 均真实落盘，**不存在 §10.2 的重建口径问题**。
+
+| 分组 | 运行数 | 成功率 | 平均工具数 | 平均 tokens | 耗时(s) | 调用次数 |
+|---|---|---|---|---|---|---|
+| baseline（§10.1，n=1） | 22 | 100% | 16.00 | 64475 | 20.89 | 21.41 |
+| fixed_topk（§10.1，n=1） | 22 | 95.45% | 5.00 | 37482 | 16.01 | 14.23 |
+| adaptive_topk（§10.1，n=1） | 22 | 90.91% | 5.27 | 30144 | 14.43 | 13.91 |
+| **oracle_required** | 66 | **95.45%** | 3.64 | 31700 | 16.70 | 14.50 |
+| **oracle_expected** | 66 | **95.45%** | 6.36 | 32789 | 16.40 | 15.79 |
+
+Recall / Precision 按构造均为 1.000（工具集就是标注本身），故不列入表。
+
+**结论一：检索缺陷的代价被精确量化。** 两个变体的失败**全部集中在 task_020，且 0/3**；其余 21 个任务在两个变体下均 3/3 成功。
+
+| 任务 | adaptive（正式轮 + 探针） | oracle_required | oracle_expected | 归因 |
+|---|---|---|---|---|
+| task_012 | 0/3 失败 `no_change` | **3/3 成功** | **3/3 成功** | 100% 由检索漏选 `edit_file` 造成 |
+| task_020 | 1/3 成功 | **0/3 失败** | **0/3 失败** | 与检索无关；给对工具也做不对 |
+
+即 **95.45% 就是「候选集一定给对」时的成功率上限**（在本装置与判定口径下）。adaptive 的 90.9% 与上限之间的缺口全部来自 task_012 的检索漏选，修 `search_hints` 即可补齐；task_020 不是检索能解决的问题。
+
+**结论二（反直觉，重要）：把候选集压到比 Top-5 更小并不能继续省 Token。**
+`oracle_required` 平均只给 3.64 个工具（比 adaptive 的 5.27 少 31%），但平均 tokens **反而更高**（31700 vs 30144）。
+剔除任一方失败的任务后（n=20）结论不变：oracle 30883 vs adaptive 30173。
+
+- 逐任务差值从 **−51152 到 +27696** tokens，量级远超 schema 本身的开销差，说明总 Token 由**轨迹长度**主导，而非候选集大小；
+- 省 Token 的收益在 16 → 5 这一段就已基本兑现（baseline 64475 → fixed@5 37482，−41.9%），**5 以下趋于平坦甚至反转**；
+- 因此「自适应地少给工具」的价值上限是成本曲线在 K≈5 处的拐点，而不是「越少越省」。结合 §10.5 的全覆盖率曲线（K=5 仅 77.3%、K=8 达 100%），**把 K 抬到 6–8 换取全覆盖，成本代价很小**，这是比继续压 K 更有前景的方向。
+
+**口径限制**：oracle 每格 3 次、主实验每格 1 次，成功率不可直接做显著性比较；baseline 的 100%（n=1）与 oracle 的 95.45%（n=3）之间的 4.5pp 差异落在 §10.4 已量化的抽样噪声范围内，**不能据此断言 baseline 优于 oracle**。可靠的结论是「task_012 可救、task_020 不可救」这一逐任务归因，它在 3 次重复下完全稳定。
+
+失败归因：oracle_required 3 次失败 = `no_tests_found` ×2 + `step_limit` ×1（装置环境 1）；oracle_expected 3 次失败 = `no_tests_found` ×3（装置环境 0）。先导烟测（`results/ablation_smoke/`，4 次）已给出同一定性结论。
 
 真实 API 脚本手动执行、不进入 unittest；运行环境需可访问模型服务。

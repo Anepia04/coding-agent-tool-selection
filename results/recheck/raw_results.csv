@@ -1,0 +1,7 @@
+task_id,experiment_mode,task_success,input_tokens,output_tokens,total_tokens,execution_time,tool_call_count,selected_tools,error_message
+task_012,fixed_topk,False,12135,2559,14694,13.4256,10,"[""list_files"", ""delete_path"", ""move_path"", ""read_file"", ""run_tests""]",
+task_012,fixed_topk,False,11420,2008,13428,9.1612,12,"[""list_files"", ""delete_path"", ""move_path"", ""read_file"", ""run_tests""]",
+task_012,adaptive_topk,False,10403,1686,12089,8.5099,11,"[""list_files"", ""delete_path"", ""move_path"", ""read_file"", ""run_tests""]",
+task_012,adaptive_topk,False,11354,2097,13451,9.1632,11,"[""list_files"", ""delete_path"", ""move_path"", ""read_file"", ""run_tests""]",
+task_020,adaptive_topk,False,29172,3853,33025,17.5511,16,"[""run_tests"", ""move_path"", ""list_files"", ""write_file"", ""delete_path""]",
+task_020,adaptive_topk,True,46473,6260,52733,25.5662,20,"[""run_tests"", ""move_path"", ""list_files"", ""write_file"", ""delete_path""]",

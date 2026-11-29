@@ -25,5 +25,7 @@ Thumbs.db
 *.log
 workspace/
 .experiment_workspaces/
+.ablation_workspaces/
+.ablation_smoke/
 results/figures/*
 !results/figures/.gitkeep
